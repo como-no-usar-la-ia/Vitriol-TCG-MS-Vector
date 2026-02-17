@@ -71,6 +71,24 @@ class Settings(BaseServiceSettings):
         description="HuggingFace model cache directory",
     )
 
+    # NATS consumer
+    nats_max_deliver: int = Field(
+        default_factory=lambda: int(os.environ.get("VECTOR_NATS_MAX_DELIVER", "10")),
+        description="Max delivery attempts for NATS messages",
+    )
+    nats_ack_wait_seconds: int = Field(
+        default_factory=lambda: int(os.environ.get("VECTOR_NATS_ACK_WAIT_SECONDS", "60")),
+        description="ACK wait timeout (seconds). Higher than other services due to embedding generation time.",
+    )
+    consumer_fetch_size: int = Field(
+        default_factory=lambda: int(os.environ.get("VECTOR_CONSUMER_FETCH_SIZE", "5")),
+        description="Number of messages to fetch per batch",
+    )
+    consumer_timeout_ms: int = Field(
+        default_factory=lambda: int(os.environ.get("VECTOR_CONSUMER_TIMEOUT_MS", "5000")),
+        description="Fetch timeout in milliseconds",
+    )
+
     # Logging
     log_format: Literal["json", "text"] = Field(
         default_factory=lambda: os.environ.get("VECTOR_LOG_FORMAT", "json"),

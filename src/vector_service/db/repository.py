@@ -20,7 +20,8 @@ class EmbeddingRepository:
         return result.scalar_one_or_none()
 
     async def count_catalog_items(self, game_id: UUID | None = None) -> int:
-        stmt = select(func.count()).select_from(CatalogItem)
+        """Count UNIQUE catalog items by canonical_name (not reprints)."""
+        stmt = select(func.count(func.distinct(CatalogItem.canonical_name))).select_from(CatalogItem)
         if game_id:
             stmt = stmt.where(CatalogItem.game_id == game_id)
         result = await self.session.execute(stmt)
@@ -39,15 +40,26 @@ class EmbeddingRepository:
         limit: int = 100,
         offset: int = 0,
     ) -> list[CatalogItem]:
-        """Get catalog items that don't have embeddings yet."""
+        """Get catalog items that don't have embeddings yet.
+
+        Returns only ONE card per canonical_name. Skips canonical_names where
+        ANY reprint already has an embedding (avoids re-indexing reprints).
+        """
+        # Subquery: canonical_names that already have at least one embedding
+        indexed_names_subq = (
+            select(CatalogItem.canonical_name)
+            .join(CatalogEmbedding, CatalogEmbedding.catalog_item_id == CatalogItem.id)
+            .distinct()
+        ).scalar_subquery()
+
         stmt = (
             select(CatalogItem)
-            .outerjoin(CatalogEmbedding)
-            .where(CatalogEmbedding.id.is_(None))
+            .distinct(CatalogItem.canonical_name)
+            .where(CatalogItem.canonical_name.not_in(indexed_names_subq))
         )
         if game_id:
             stmt = stmt.where(CatalogItem.game_id == game_id)
-        stmt = stmt.order_by(CatalogItem.canonical_name).offset(offset).limit(limit)
+        stmt = stmt.order_by(CatalogItem.canonical_name, CatalogItem.set_code).offset(offset).limit(limit)
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
 
@@ -110,7 +122,11 @@ class EmbeddingRepository:
         limit: int = 20,
         game_id: UUID | None = None,
     ) -> list[dict]:
-        """Search for similar cards using cosine distance."""
+        """Search for similar cards using cosine distance.
+
+        Only one embedding per canonical_name exists in the DB
+        (enforced by get_unindexed_items), so results are inherently unique.
+        """
         from pgvector.sqlalchemy import Vector
 
         embedding_str = "[" + ",".join(str(x) for x in query_embedding) + "]"

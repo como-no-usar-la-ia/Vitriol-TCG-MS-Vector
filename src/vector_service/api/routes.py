@@ -7,6 +7,11 @@ from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel
 
 from vector_service.api.dependencies import DbSessionDep
+from vector_service.security import (
+    sanitize_search_query,
+    format_search_results,
+    PromptInjectionError,
+)
 
 
 router = APIRouter(prefix="/vector", tags=["Vector"])
@@ -62,7 +67,16 @@ async def embed_text(request: EmbedRequest, session: DbSessionDep):
             detail="Embedding provider not initialized",
         )
 
+    # Sanitize input texts
     texts = request.texts or [request.text]
+    try:
+        texts = [sanitize_search_query(text) for text in texts]
+    except (PromptInjectionError, ValueError) as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid input: {str(e)}",
+        )
+
     embeddings = await provider.embed(texts)
 
     return EmbedResponse(
@@ -101,6 +115,15 @@ async def semantic_search(request: SemanticSearchRequest, session: DbSessionDep)
     from vector_service.db.repository import EmbeddingRepository
     from vector_service.main import get_provider
 
+    # Sanitize search query
+    try:
+        sanitized_query = sanitize_search_query(request.query)
+    except (PromptInjectionError, ValueError) as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid search query: {str(e)}",
+        )
+
     provider = get_provider()
     if provider is None:
         raise HTTPException(
@@ -108,7 +131,7 @@ async def semantic_search(request: SemanticSearchRequest, session: DbSessionDep)
             detail="Embedding provider not initialized",
         )
 
-    query_embedding = await provider.embed_single(request.query)
+    query_embedding = await provider.embed_single(sanitized_query)
 
     repo = EmbeddingRepository(session)
     items = await repo.semantic_search(
@@ -117,10 +140,13 @@ async def semantic_search(request: SemanticSearchRequest, session: DbSessionDep)
         game_id=request.game_id,
     )
 
+    # Format results to clearly mark as data
+    formatted_results = format_search_results(items)
+
     return SemanticSearchResponse(
-        items=items,
-        query=request.query,
-        total=len(items),
+        items=formatted_results["results"],
+        query=sanitized_query,
+        total=formatted_results["metadata"]["count"],
     )
 
 

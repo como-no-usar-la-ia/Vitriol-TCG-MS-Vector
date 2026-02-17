@@ -39,7 +39,9 @@ _provider = None
 
 
 def get_provider():
-    """Get the global embedding provider instance."""
+    """Get the global embedding provider instance, initializing on first call."""
+    if _provider is None:
+        _init_provider()
     return _provider
 
 
@@ -228,6 +230,41 @@ def index_card(card_id: str):
         await provider.close()
 
     asyncio.run(do_index())
+
+
+@cli.command("consumer")
+@click.option("--max-reconnect", default=None, type=int, help="Max NATS reconnection attempts")
+def consumer(max_reconnect: int | None) -> None:
+    """Start NATS consumer for catalog resolved events."""
+
+    async def run_consumer() -> None:
+        from vector_service.nats.client import get_nats_service, close_nats_service
+        from vector_service.nats.consumer import CatalogResolvedConsumer
+
+        await init_db()
+        nats_service = await get_nats_service()
+
+        consumer_instance = CatalogResolvedConsumer(
+            js=nats_service.jetstream,
+        )
+
+        def signal_handler(sig, frame):
+            logger.info("Received shutdown signal")
+            sys.exit(0)
+
+        signal.signal(signal.SIGINT, signal_handler)
+        signal.signal(signal.SIGTERM, signal_handler)
+
+        try:
+            logger.info("Starting vector indexer consumer...")
+            await consumer_instance.start()
+        except KeyboardInterrupt:
+            logger.info("Received interrupt, shutting down...")
+            await consumer_instance.stop()
+            await close_nats_service()
+            await close_db_engine()
+
+    asyncio.run(run_consumer())
 
 
 @cli.command("status")
