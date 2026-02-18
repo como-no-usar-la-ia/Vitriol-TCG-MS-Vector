@@ -150,6 +150,62 @@ async def semantic_search(request: SemanticSearchRequest, session: DbSessionDep)
     )
 
 
+class CollectionSearchRequest(BaseModel):
+    query: str
+    catalog_item_ids: list[str]
+    limit: int = 20
+    game_id: UUID | None = None
+
+
+@router.post("/search-collection", response_model=SemanticSearchResponse)
+async def semantic_search_in_collection(
+    request: CollectionSearchRequest, session: DbSessionDep
+):
+    """Semantic search restricted to a set of catalog item IDs (user's collection)."""
+    from uuid import UUID as _UUID
+
+    from vector_service.db.repository import EmbeddingRepository
+    from vector_service.main import get_provider
+
+    if not request.catalog_item_ids:
+        return SemanticSearchResponse(items=[], query=request.query, total=0)
+
+    try:
+        sanitized_query = sanitize_search_query(request.query)
+    except (PromptInjectionError, ValueError) as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid search query: {str(e)}",
+        )
+
+    provider = get_provider()
+    if provider is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Embedding provider not initialized",
+        )
+
+    query_embedding = await provider.embed_single(sanitized_query)
+
+    catalog_uuids = [_UUID(cid) for cid in request.catalog_item_ids]
+
+    repo = EmbeddingRepository(session)
+    items = await repo.semantic_search_in_collection(
+        query_embedding=query_embedding,
+        catalog_item_ids=catalog_uuids,
+        limit=request.limit,
+        game_id=request.game_id,
+    )
+
+    formatted_results = format_search_results(items)
+
+    return SemanticSearchResponse(
+        items=formatted_results["results"],
+        query=sanitized_query,
+        total=formatted_results["metadata"]["count"],
+    )
+
+
 @health_router.get("/health", tags=["Health"])
 async def health_check() -> HealthResponse:
     return HealthResponse(

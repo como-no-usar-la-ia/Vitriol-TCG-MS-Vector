@@ -164,3 +164,59 @@ class EmbeddingRepository:
             })
 
         return items
+
+    async def semantic_search_in_collection(
+        self,
+        query_embedding: list[float],
+        catalog_item_ids: list[UUID],
+        limit: int = 20,
+        game_id: UUID | None = None,
+    ) -> list[dict]:
+        """Search for similar cards within a specific set of catalog items.
+
+        Same as semantic_search() but restricted to the given catalog_item_ids,
+        so results only come from the user's collection.
+        """
+        if not catalog_item_ids:
+            return []
+
+        from pgvector.sqlalchemy import Vector
+
+        embedding_str = "[" + ",".join(str(x) for x in query_embedding) + "]"
+
+        stmt = (
+            select(
+                CatalogItem,
+                CatalogEmbedding.embedding.cosine_distance(
+                    text(f"'{embedding_str}'::vector")
+                ).label("distance"),
+            )
+            .join(CatalogEmbedding)
+            .where(
+                CatalogEmbedding.embedding.isnot(None),
+                CatalogItem.id.in_(catalog_item_ids),
+            )
+        )
+
+        if game_id:
+            stmt = stmt.where(CatalogItem.game_id == game_id)
+
+        stmt = stmt.order_by("distance").limit(limit)
+        result = await self.session.execute(stmt)
+
+        items = []
+        for row in result.all():
+            item, distance = row
+            items.append({
+                "id": str(item.id),
+                "canonical_name": item.canonical_name,
+                "set_code": item.set_code,
+                "collector_number": item.collector_number,
+                "rarity": item.rarity,
+                "type_line": item.type_line,
+                "mana_cost": item.mana_cost,
+                "image_uri": item.image_uri,
+                "similarity": round(1.0 - distance, 4),
+            })
+
+        return items

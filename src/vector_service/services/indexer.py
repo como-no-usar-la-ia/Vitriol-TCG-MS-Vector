@@ -11,6 +11,27 @@ from vector_service.embeddings.base import EmbeddingProvider
 
 logger = logging.getLogger(__name__)
 
+# Bilingual keyword map: English → Spanish equivalents
+# Allows semantic search in either language to match correctly
+_KEYWORD_TRANSLATIONS = {
+    "Haste": "Prisa, Celeridad",
+    "Flying": "Volar, Vuelo",
+    "Trample": "Arrollar, Atropellar",
+    "Lifelink": "Vínculo vital",
+    "Deathtouch": "Toque mortal, Toque letal",
+    "First Strike": "Daño primero, Golpe primero",
+    "Double Strike": "Doble daño, Doble golpe",
+    "Flash": "Destello",
+    "Vigilance": "Vigilancia",
+    "Reach": "Alcance",
+    "Menace": "Amenazar",
+    "Indestructible": "Indestructible",
+    "Hexproof": "Antimaleficio, Resistencia a magia",
+    "Ward": "Protección, Resguardo",
+    "Defender": "Defensor",
+    "Treasure": "Tesoro",
+}
+
 
 class VectorIndexer:
     """Service for generating and storing card embeddings."""
@@ -64,10 +85,18 @@ class VectorIndexer:
         if power is not None and toughness is not None:
             parts.append(f"Power/Toughness: {power}/{toughness}")
 
-        # Keywords
+        # Keywords with bilingual translations
         keywords = card.attributes.get("keywords", [])
         if keywords:
             parts.append(f"Keywords: {', '.join(keywords)}")
+            # Add Spanish translations for cross-language search
+            translations = []
+            for kw in keywords:
+                tr = _KEYWORD_TRANSLATIONS.get(kw)
+                if tr:
+                    translations.append(tr)
+            if translations:
+                parts.append(f"Palabras clave: {', '.join(translations)}")
 
         # Rarity
         if card.rarity:

@@ -40,16 +40,26 @@ class BGEM3Provider(EmbeddingProvider):
             )
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
+        """Embed documents with E5 'passage: ' prefix."""
         self._load_model()
+        prefixed = [f"passage: {t}" for t in texts]
         loop = asyncio.get_event_loop()
         embeddings = await loop.run_in_executor(
-            None, partial(self._model.encode, texts, normalize_embeddings=True)
+            None, partial(self._model.encode, prefixed, normalize_embeddings=True)
         )
         return [emb.tolist() for emb in embeddings]
 
     async def embed_single(self, text: str) -> list[float]:
-        results = await self.embed([text])
-        return results[0]
+        """Embed a search query with E5 'query: ' prefix."""
+        self._load_model()
+        loop = asyncio.get_event_loop()
+        embeddings = await loop.run_in_executor(
+            None,
+            partial(
+                self._model.encode, [f"query: {text}"], normalize_embeddings=True
+            ),
+        )
+        return embeddings[0].tolist()
 
     def get_dimensions(self) -> int:
         return 1024
