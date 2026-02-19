@@ -13,6 +13,12 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from sqlalchemy import select
 
+from mtcg_common.logging import configure_logging, get_logger
+from mtcg_common.metrics import (
+    PrometheusASGIMiddleware,
+    init_metrics,
+    metrics_endpoint,
+)
 from vector_service.api.routes import health_router, router
 from vector_service.config import get_settings
 from vector_service.database import (
@@ -21,7 +27,6 @@ from vector_service.database import (
     get_db_session,
     init_db,
 )
-from mtcg_common.logging import configure_logging, get_logger
 
 settings = get_settings()
 
@@ -77,6 +82,13 @@ async def lifespan(app: FastAPI):
     """Lifespan context manager for startup/shutdown."""
     logger.info("Starting Vector Indexer Service...")
 
+    # Initialize metrics
+    init_metrics(
+        service_name="vector-service",
+        service_version="0.1.0",
+        environment=settings.environment,
+    )
+
     try:
         await init_db()
         logger.info("Database connection established")
@@ -98,6 +110,9 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+
+# Prometheus metrics middleware (must be first to track all requests)
+app.add_middleware(PrometheusASGIMiddleware, app_name="vector-service")
 
 app.include_router(router)
 app.include_router(health_router)
@@ -122,6 +137,12 @@ async def root():
         "version": "0.1.0",
         "status": "running",
     }
+
+
+@app.get("/metrics")
+async def metrics():
+    """Metrics endpoint for observability."""
+    return await metrics_endpoint()
 
 
 # CLI
