@@ -1,16 +1,32 @@
-"""SQLAlchemy models for vector indexer.
+"""SQLAlchemy models for Vector Indexer Service.
 
-Re-uses CatalogItem and CatalogEmbedding from catalog service models,
-but defines them here to avoid cross-service imports.
+Imports shared catalog models from mtcg_common and defines Vector-specific models.
+
+WHY CatalogEmbedding is defined here (not in mtcg-common):
+- CatalogEmbedding uses pgvector.sqlalchemy.Vector type for the embedding column
+- pgvector is only installed in services that need it (Catalog, Vector)
+- If defined in mtcg-common, services without pgvector (like Search) would fail to import
+- This is a deliberate design decision to avoid forcing pgvector dependency on all services
+
+Models defined locally:
+- CatalogEmbedding: Vector embeddings (requires pgvector)
 """
 
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID, uuid4
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Numeric, SmallInteger, String, Text
+from sqlalchemy import DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PG_UUID
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+# Import shared catalog models from mtcg_common
+from mtcg_common.db.catalog import (
+    Base,
+    CatalogItem,
+    Game,
+)
 
 
 def utc_now() -> datetime:
@@ -20,41 +36,20 @@ def utc_now() -> datetime:
 EMBEDDING_DIM = 1024
 
 
-class Base(DeclarativeBase):
-    pass
-
-
-class CatalogItem(Base):
-    """Read-only model for catalog_item table."""
-
-    __tablename__ = "catalog_item"
-
-    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
-    game_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
-    canonical_name: Mapped[str] = mapped_column(String(300), nullable=False)
-    set_code: Mapped[str] = mapped_column(String(20), nullable=False)
-    collector_number: Mapped[str] = mapped_column(String(20), nullable=False)
-    rarity: Mapped[str | None] = mapped_column(String(20))
-    type_line: Mapped[str | None] = mapped_column(String(300))
-    oracle_text: Mapped[str | None] = mapped_column(Text)
-    mana_cost: Mapped[str | None] = mapped_column(String(100))
-    cmc: Mapped[float | None] = mapped_column(Numeric(10, 2))
-    attributes: Mapped[dict] = mapped_column(JSONB, default=dict)
-    image_uri: Mapped[str | None] = mapped_column(Text)
-    released_at: Mapped[date | None] = mapped_column(Date)
-    is_reprint: Mapped[bool] = mapped_column(Boolean, default=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-
-    embedding: Mapped["CatalogEmbedding"] = relationship(
-        "CatalogEmbedding", back_populates="catalog_item", uselist=False
-    )
-
-
 class CatalogEmbedding(Base):
-    """Vector embeddings for semantic search."""
+    """Vector embeddings for semantic search.
+
+    WHY THIS MODEL IS DEFINED LOCALLY (not in mtcg-common):
+    - The 'embedding' column uses pgvector.sqlalchemy.Vector type
+    - pgvector is only installed in Catalog and Vector services
+    - Other services (Search, BFF, etc.) don't have pgvector and would fail on import
+    - This allows shared catalog models without forcing pgvector on all services
+
+    Maps to: catalog_embedding
+    """
 
     __tablename__ = "catalog_embedding"
+    __table_args__ = {'extend_existing': True}  # Allow multiple definitions for Alembic
 
     id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
     catalog_item_id: Mapped[UUID] = mapped_column(
@@ -63,7 +58,8 @@ class CatalogEmbedding(Base):
         nullable=False,
         unique=True,
     )
-    embedding = mapped_column(Vector(EMBEDDING_DIM), nullable=True)
+    # Vector embedding with pgvector type
+    embedding: Mapped[Any] = mapped_column(Vector(EMBEDDING_DIM), nullable=True)
     embedding_model: Mapped[str] = mapped_column(String(100), nullable=False)
     embedding_version: Mapped[int] = mapped_column(default=1)
     filters: Mapped[dict] = mapped_column(JSONB, default=dict)
@@ -71,15 +67,22 @@ class CatalogEmbedding(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
-    catalog_item: Mapped["CatalogItem"] = relationship("CatalogItem", back_populates="embedding")
+    # Relationships - unidirectional (no back_populates in CatalogItem)
+    # This avoids the need to define the relationship in mtcg-common
+    catalog_item: Mapped["CatalogItem"] = relationship(
+        "CatalogItem",
+        foreign_keys=[catalog_item_id],
+        lazy="raise",  # Vector Service doesn't need to load CatalogItem
+    )
 
 
-class Game(Base):
-    """Read-only model for game table."""
-
-    __tablename__ = "game"
-
-    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
-    code: Mapped[str] = mapped_column(String(20), unique=True, nullable=False)
-    name: Mapped[str] = mapped_column(String(100), nullable=False)
-    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+__all__ = [
+    # Shared models (from mtcg-common)
+    "Base",
+    "CatalogItem",
+    "Game",
+    # Local models (defined here due to pgvector dependency)
+    "CatalogEmbedding",
+    # Constants
+    "EMBEDDING_DIM",
+]
