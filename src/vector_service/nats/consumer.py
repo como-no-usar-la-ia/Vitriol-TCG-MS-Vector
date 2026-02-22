@@ -106,7 +106,9 @@ class CatalogResolvedConsumer:
             envelope = json.loads(msg.data)
             payload = envelope.get("payload", {})
             card = payload.get("card", {})
-            catalog_item_id = card.get("catalog_item_id")
+
+            # Use catalog_item_id (new field) with fallback to catalog_card_id (legacy)
+            catalog_item_id = card.get("catalog_item_id") or card.get("catalog_card_id")
 
             if not catalog_item_id:
                 logger.warning("Message missing catalog_item_id, skipping")
