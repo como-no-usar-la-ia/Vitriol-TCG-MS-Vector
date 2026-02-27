@@ -11,27 +11,6 @@ from vector_service.embeddings.base import EmbeddingProvider
 
 logger = logging.getLogger(__name__)
 
-# Bilingual keyword map: English → Spanish equivalents
-# Allows semantic search in either language to match correctly
-_KEYWORD_TRANSLATIONS = {
-    "Haste": "Prisa, Celeridad",
-    "Flying": "Volar, Vuelo",
-    "Trample": "Arrollar, Atropellar",
-    "Lifelink": "Vínculo vital",
-    "Deathtouch": "Toque mortal, Toque letal",
-    "First Strike": "Daño primero, Golpe primero",
-    "Double Strike": "Doble daño, Doble golpe",
-    "Flash": "Destello",
-    "Vigilance": "Vigilancia",
-    "Reach": "Alcance",
-    "Menace": "Amenazar",
-    "Indestructible": "Indestructible",
-    "Hexproof": "Antimaleficio, Resistencia a magia",
-    "Ward": "Protección, Resguardo",
-    "Defender": "Defensor",
-    "Treasure": "Tesoro",
-}
-
 
 class VectorIndexer:
     """Service for generating and storing card embeddings."""
@@ -46,26 +25,53 @@ class VectorIndexer:
         self.batch_size = batch_size
         self.db_batch_size = db_batch_size
 
-    def build_document(self, card: CatalogItem) -> str:
-        """Build a canonical text document from a card for embedding.
+    # Type lines that carry no semantic meaning for search
+    _JUNK_TYPE_LINES = frozenset({
+        "Card", "Card // Card", "Stickers", "Emblem // Card",
+    })
 
-        Combines name, type, mana cost, oracle text, and attributes
-        into a single searchable document.
+    # Minimum doc_text length for a useful embedding.
+    # Below this, embeddings are too generic and pollute search results.
+    MIN_DOC_LENGTH = 50
+
+    def _has_semantic_content(self, card: CatalogItem) -> bool:
+        """Check if a card has enough content to produce a useful embedding.
+
+        Filters out ads, decklists, blank cards, checklists, bios,
+        and other non-game entries whose embeddings pollute search.
         """
+        type_line = card.type_line or ""
+
+        # Junk type lines are never indexable (ads, decklists, checklists, bios)
+        if type_line in self._JUNK_TYPE_LINES or not type_line:
+            return False
+
+        return True
+
+    def build_document(self, card: CatalogItem) -> str | None:
+        """Build a semantic text document from a card for embedding.
+
+        Focuses on mechanics-relevant content (type, mana, oracle text,
+        colors, P/T) to maximize semantic search quality. Name-based
+        search uses /search/by-translated-name instead.
+
+        Returns None for cards without meaningful semantic content
+        (ads, decklists, blank cards).
+        """
+        if not self._has_semantic_content(card):
+            return None
+
         parts = []
 
-        # Card name (most important)
-        parts.append(card.canonical_name)
-
-        # Type line
+        # Type line — semantically useful ("Creature — Elf", "Instant")
         if card.type_line:
             parts.append(card.type_line)
 
-        # Mana cost
+        # Mana cost — relevant for cost-based queries
         if card.mana_cost:
             parts.append(f"Mana: {card.mana_cost}")
 
-        # Oracle text (card abilities)
+        # Oracle text — the core of semantic search
         if card.oracle_text:
             parts.append(card.oracle_text)
 
@@ -85,27 +91,13 @@ class VectorIndexer:
         if power is not None and toughness is not None:
             parts.append(f"Power/Toughness: {power}/{toughness}")
 
-        # Keywords with bilingual translations
-        keywords = card.attributes.get("keywords", [])
-        if keywords:
-            parts.append(f"Keywords: {', '.join(keywords)}")
-            # Add Spanish translations for cross-language search
-            translations = []
-            for kw in keywords:
-                tr = _KEYWORD_TRANSLATIONS.get(kw)
-                if tr:
-                    translations.append(tr)
-            if translations:
-                parts.append(f"Palabras clave: {', '.join(translations)}")
+        doc = "\n".join(parts)
 
-        # Rarity
-        if card.rarity:
-            parts.append(f"Rarity: {card.rarity}")
+        # Embeddings from very __REDACTADO_INTERNAL_API_SECRET__ texts are too generic and pollute results
+        if len(doc) < self.MIN_DOC_LENGTH:
+            return None
 
-        # Set
-        parts.append(f"Set: {card.set_code}")
-
-        return "\n".join(parts)
+        return doc
 
     def build_filters(self, card: CatalogItem) -> dict:
         """Build pre-computed filters for hybrid search."""
@@ -143,13 +135,22 @@ class VectorIndexer:
             Dict with created/updated counts.
         """
         if not cards:
-            return {"created": 0, "updated": 0}
+            return {"created": 0, "updated": 0, "skipped": 0}
 
-        # Build documents
+        # Build documents, filtering out cards without semantic content
+        indexable_cards = []
         documents = []
+        skipped = 0
         for card in cards:
             doc = self.build_document(card)
+            if doc is None:
+                skipped += 1
+                continue
+            indexable_cards.append(card)
             documents.append(doc)
+
+        if not documents:
+            return {"created": 0, "updated": 0, "skipped": skipped}
 
         # Generate embeddings
         embeddings = await self.provider.embed(documents)
@@ -157,7 +158,7 @@ class VectorIndexer:
         # Prepare upsert data
         model_name = self.provider.get_model_name()
         upsert_data = []
-        for card, doc, embedding in zip(cards, documents, embeddings):
+        for card, doc, embedding in zip(indexable_cards, documents, embeddings):
             upsert_data.append({
                 "catalog_item_id": card.id,
                 "embedding": embedding,
@@ -168,13 +169,16 @@ class VectorIndexer:
 
         # Store in DB
         repo = EmbeddingRepository(session)
-        return await repo.upsert_embeddings(upsert_data)
+        result = await repo.upsert_embeddings(upsert_data)
+        result["skipped"] = skipped
+        return result
 
     async def index_all(
         self,
         session: AsyncSession,
         game_id: UUID | None = None,
         progress_callback=None,
+        force: bool = False,
     ) -> dict:
         """Index all unindexed catalog items.
 
@@ -203,15 +207,24 @@ class VectorIndexer:
 
         total_created = 0
         total_updated = 0
-        offset = 0
+        total_skipped = 0
 
         while True:
-            # Fetch batch of unindexed items
-            items = await repo.get_unindexed_items(
-                game_id=game_id,
-                limit=self.batch_size,
-                offset=0,  # Always 0 because indexed items are filtered out
-            )
+            # Fetch batch of items (all if force, else only unindexed)
+            if force:
+                items = await repo.get_all_items_for_reindex(
+                    game_id=game_id,
+                    limit=self.batch_size,
+                    offset=total_created + total_updated + total_skipped,
+                )
+            else:
+                items = await repo.get_unindexed_items(
+                    game_id=game_id,
+                    limit=self.batch_size,
+                    # Skipped items never get embeddings, so they stay in the
+                    # unindexed set. Advance offset past them to avoid loops.
+                    offset=total_skipped,
+                )
 
             if not items:
                 break
@@ -220,6 +233,7 @@ class VectorIndexer:
             stats = await self.index_batch(session, items)
             total_created += stats["created"]
             total_updated += stats["updated"]
+            total_skipped += stats.get("skipped", 0)
 
             indexed_so_far = total_created + total_updated
             logger.info(

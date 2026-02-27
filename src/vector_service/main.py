@@ -177,7 +177,8 @@ def serve(host: str, port: int, log_level: str):
 @cli.command("index-all")
 @click.option("--game", default=None, help="Game code (mtg, lairen). All if not specified.")
 @click.option("--batch-size", default=None, type=int, help="Batch size for embedding generation")
-def index_all(game: str | None, batch_size: int | None):
+@click.option("--force", is_flag=True, default=False, help="Re-index all items, even if already indexed.")
+def index_all(game: str | None, batch_size: int | None, force: bool):
     """Index all catalog items with embeddings."""
 
     async def do_index():
@@ -205,12 +206,14 @@ def index_all(game: str | None, batch_size: int | None):
                 logger.info(f"Indexing game: {game}", extra={"game_id": str(game_id)})
 
             def progress(indexed, total):
-                click.echo(f"  Progress: {indexed}/{total} ({indexed/total*100:.1f}%)")
+                pct = f"{indexed/total*100:.1f}%" if total else "?"
+                click.echo(f"  Progress: {indexed}/{total} ({pct})")
 
             stats = await indexer.index_all(
                 session=session,
                 game_id=game_id,
                 progress_callback=progress,
+                force=force,
             )
 
             click.echo(f"Indexing complete: {stats['created']} created, {stats['updated']} updated")
@@ -218,6 +221,50 @@ def index_all(game: str | None, batch_size: int | None):
         await provider.close()
 
     asyncio.run(do_index())
+
+
+@cli.command("cleanup-duplicates")
+@click.option("--game", default=None, help="Game code (mtg, lairen). All if not specified.")
+@click.option("--dry-run", is_flag=True, default=False, help="Show count without deleting.")
+def cleanup_duplicates(game: str | None, dry_run: bool):
+    """Remove duplicate embeddings, keeping ONE per canonical_name (longest doc_text)."""
+
+    async def do_cleanup():
+        from vector_service.db.models import Game as GameModel
+        from vector_service.db.repository import EmbeddingRepository
+
+        async with get_db_session() as session:
+            game_id = None
+            if game:
+                result = await session.execute(select(GameModel).where(GameModel.code == game))
+                game_record = result.scalar_one_or_none()
+                if not game_record:
+                    click.echo(f"Game '{game}' not found")
+                    return
+                game_id = game_record.id
+
+            repo = EmbeddingRepository(session)
+
+            total_embeddings = await repo.count_embeddings(game_id)
+            total_unique = await repo.count_catalog_items(game_id)
+            duplicates = total_embeddings - total_unique
+
+            click.echo(f"Total embeddings:    {total_embeddings}")
+            click.echo(f"Unique names:        {total_unique}")
+            click.echo(f"Duplicates to delete: {duplicates}")
+
+            if dry_run:
+                click.echo("(dry-run, no changes made)")
+                return
+
+            if duplicates <= 0:
+                click.echo("No duplicates found.")
+                return
+
+            deleted = await repo.delete_redundant_embeddings(game_id)
+            click.echo(f"Deleted {deleted} duplicate embeddings.")
+
+    asyncio.run(do_cleanup())
 
 
 @cli.command("index-card")

@@ -25,6 +25,11 @@ def _make_card(**overrides):
     card.image_uri = overrides.get("image_uri", "https://example.com/bolt.jpg")
     card.released_at = overrides.get("released_at", date(1993, 8, 5))
     card.is_reprint = overrides.get("is_reprint", False)
+    card.printed_name_es = overrides.get("printed_name_es", None)
+    card.printed_name_fr = overrides.get("printed_name_fr", None)
+    card.printed_name_it = overrides.get("printed_name_it", None)
+    card.printed_name_pt = overrides.get("printed_name_pt", None)
+    card.printed_name_de = overrides.get("printed_name_de", None)
     return card
 
 
@@ -41,12 +46,15 @@ class TestBuildDocument:
         card = _make_card()
         doc = self.indexer.build_document(card)
 
-        assert "Lightning Bolt" in doc
+        # Semantic content preserved
         assert "Instant" in doc
         assert "{R}" in doc
         assert "3 damage" in doc
         assert "Red" in doc
-        assert "LEA" in doc
+        # Non-semantic metadata removed from doc_text
+        assert "Set:" not in doc
+        assert "Rarity:" not in doc
+        assert "Keywords:" not in doc
 
     def test_creature_with_power_toughness(self):
         card = _make_card(
@@ -65,22 +73,23 @@ class TestBuildDocument:
 
     def test_colorless_card(self):
         card = _make_card(
-            canonical_name="Sol Ring",
+            canonical_name="Chromatic Lantern",
             type_line="Artifact",
-            oracle_text="{T}: Add {C}{C}.",
-            mana_cost="{1}",
+            oracle_text="Lands you control have \"{T}: Add one mana of any color.\"\n{T}: Add one mana of any color.",
+            mana_cost="{3}",
             attributes={"colors": [], "keywords": []},
         )
         doc = self.indexer.build_document(card)
 
-        assert "Sol Ring" in doc
         assert "Artifact" in doc
+        assert "one mana of any color" in doc
         assert "Colors:" not in doc
 
-    def test_card_with_keywords(self):
+    def test_card_with_keywords_in_oracle(self):
         card = _make_card(
             canonical_name="Baneslayer Angel",
             type_line="Creature — Angel",
+            oracle_text="Flying, first strike, lifelink, protection from Demons and from Dragons",
             attributes={
                 "colors": ["W"],
                 "keywords": ["Flying", "First strike", "Lifelink"],
@@ -90,11 +99,15 @@ class TestBuildDocument:
         )
         doc = self.indexer.build_document(card)
 
-        assert "Flying" in doc
-        assert "First strike" in doc
-        assert "Lifelink" in doc
+        # Keywords come from oracle_text, not a separate Keywords: section
+        assert "flying" in doc.lower()
+        assert "first strike" in doc.lower()
+        assert "lifelink" in doc.lower()
+        assert "Keywords:" not in doc
+        assert "Palabras clave:" not in doc
 
-    def test_no_oracle_text(self):
+    def test_vanilla_land_returns_none(self):
+        """Basic lands without oracle_text are too __REDACTADO_INTERNAL_API_SECRET__ for useful embeddings."""
         card = _make_card(
             canonical_name="Forest",
             type_line="Basic Land — Forest",
@@ -103,10 +116,53 @@ class TestBuildDocument:
             cmc=0,
             attributes={"colors": []},
         )
-        doc = self.indexer.build_document(card)
+        assert self.indexer.build_document(card) is None
 
-        assert "Forest" in doc
-        assert "Basic Land" in doc
+    def test_junk_card_returns_none(self):
+        """Cards without oracle_text and junk type_line produce no document."""
+        card = _make_card(
+            canonical_name="1999 World Championships Ad",
+            type_line="Card",
+            oracle_text=None,
+            mana_cost=None,
+            attributes={"colors": []},
+        )
+        assert self.indexer.build_document(card) is None
+
+    def test_junk_double_face_card_returns_none(self):
+        card = _make_card(
+            canonical_name="Some Decklist",
+            type_line="Card // Card",
+            oracle_text=None,
+            mana_cost=None,
+            attributes={"colors": []},
+        )
+        assert self.indexer.build_document(card) is None
+
+    def test_card_with_oracle_text_above_min_length(self):
+        """Cards with enough semantic content are indexed regardless of type_line."""
+        card = _make_card(
+            canonical_name="Some Card",
+            type_line="Enchantment",
+            oracle_text="At the beginning of your upkeep, draw a card.",
+            mana_cost="{2}{U}",
+            attributes={"colors": ["U"]},
+        )
+        doc = self.indexer.build_document(card)
+        assert doc is not None
+        assert "draw a card" in doc
+
+    def test_short_doc_text_returns_none(self):
+        """Cards whose assembled doc_text is too __REDACTADO_INTERNAL_API_SECRET__ produce no embedding."""
+        card = _make_card(
+            canonical_name="Sol Ring",
+            type_line="Artifact",
+            oracle_text="{T}: Add {C}{C}.",
+            mana_cost="{1}",
+            attributes={"colors": [], "keywords": []},
+        )
+        doc = self.indexer.build_document(card)
+        assert doc is None  # "Artifact\nMana: {1}\n{T}: Add {C}{C}." = 35 chars < 50
 
 
 class TestBuildFilters:
@@ -152,7 +208,7 @@ class TestIndexBatch:
 
         session = AsyncMock()
         result = await indexer.index_batch(session, [])
-        assert result == {"created": 0, "updated": 0}
+        assert result == {"created": 0, "updated": 0, "skipped": 0}
 
     @pytest.mark.asyncio
     async def test_index_batch_calls_provider(self):

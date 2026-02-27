@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from vector_service.api.dependencies import DbSessionDep
 from vector_service.security import (
@@ -40,6 +40,7 @@ class SemanticSearchRequest(BaseModel):
     query: str
     limit: int = 20
     game_id: UUID | None = None
+    min_similarity: float = Field(0.5, ge=0.0, le=1.0, description="Minimum similarity threshold")
 
 
 class SemanticSearchResponse(BaseModel):
@@ -138,6 +139,7 @@ async def semantic_search(request: SemanticSearchRequest, session: DbSessionDep)
         query_embedding=query_embedding,
         limit=request.limit,
         game_id=request.game_id,
+        min_similarity=request.min_similarity,
     )
 
     # Format results to clearly mark as data
@@ -155,6 +157,7 @@ class CollectionSearchRequest(BaseModel):
     catalog_item_ids: list[str]
     limit: int = 20
     game_id: UUID | None = None
+    min_similarity: float = Field(0.5, ge=0.0, le=1.0, description="Minimum similarity threshold")
 
 
 @router.post("/search-collection", response_model=SemanticSearchResponse)
@@ -195,6 +198,7 @@ async def semantic_search_in_collection(
         catalog_item_ids=catalog_uuids,
         limit=request.limit,
         game_id=request.game_id,
+        min_similarity=request.min_similarity,
     )
 
     formatted_results = format_search_results(items)

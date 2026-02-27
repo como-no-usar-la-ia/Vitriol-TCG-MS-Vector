@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vector_service.db.models import CatalogEmbedding, CatalogItem, Game
@@ -34,6 +34,23 @@ class EmbeddingRepository:
         result = await self.session.execute(stmt)
         return result.scalar() or 0
 
+    async def get_all_items_for_reindex(
+        self,
+        game_id: UUID | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[CatalogItem]:
+        """Get ALL catalog items (one per canonical_name) for forced re-indexing."""
+        stmt = (
+            select(CatalogItem)
+            .distinct(CatalogItem.canonical_name)
+        )
+        if game_id:
+            stmt = stmt.where(CatalogItem.game_id == game_id)
+        stmt = stmt.order_by(CatalogItem.canonical_name, CatalogItem.set_code).offset(offset).limit(limit)
+        result = await self.session.execute(stmt)
+        return list(result.scalars().all())
+
     async def get_unindexed_items(
         self,
         game_id: UUID | None = None,
@@ -62,6 +79,100 @@ class EmbeddingRepository:
         stmt = stmt.order_by(CatalogItem.canonical_name, CatalogItem.set_code).offset(offset).limit(limit)
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
+
+    @staticmethod
+    def _stale_condition():
+        """SQLAlchemy OR condition: any available translation missing from doc_text."""
+        from sqlalchemy import or_
+        conditions = []
+        for lang in ("es", "fr", "it", "pt", "de"):
+            col = getattr(CatalogItem, f"printed_name_{lang}")
+            conditions.append(
+                col.isnot(None)
+                & (func.strpos(CatalogEmbedding.doc_text, func.left(col, 10)) == 0)
+            )
+        return or_(*conditions)
+
+    async def count_stale_translation_items(self, game_id: UUID | None = None) -> int:
+        """Count catalog items whose embeddings are missing any available translation."""
+        stmt = (
+            select(func.count(func.distinct(CatalogItem.canonical_name)))
+            .join(CatalogEmbedding, CatalogEmbedding.catalog_item_id == CatalogItem.id)
+            .where(self._stale_condition())
+        )
+        if game_id:
+            stmt = stmt.where(CatalogItem.game_id == game_id)
+        result = await self.session.execute(stmt)
+        return result.scalar() or 0
+
+    async def get_stale_translation_items(
+        self,
+        game_id: UUID | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[CatalogItem]:
+        """Get catalog items whose embeddings are missing any available translation.
+
+        Returns ONE item per canonical_name. Prefers the item with the longest
+        existing doc_text (most complete).
+        """
+        stmt = (
+            select(CatalogItem)
+            .join(CatalogEmbedding, CatalogEmbedding.catalog_item_id == CatalogItem.id)
+            .where(self._stale_condition())
+            .distinct(CatalogItem.canonical_name)
+            .order_by(
+                CatalogItem.canonical_name,
+                func.length(CatalogEmbedding.doc_text).desc(),
+            )
+            .offset(offset)
+            .limit(limit)
+        )
+        if game_id:
+            stmt = stmt.where(CatalogItem.game_id == game_id)
+        result = await self.session.execute(stmt)
+        return list(result.scalars().all())
+
+    async def delete_redundant_embeddings(self, game_id: UUID | None = None) -> int:
+        """Delete duplicate embeddings, keeping ONE per canonical_name.
+
+        Keeps the embedding with the longest doc_text (most complete translation data).
+        Returns the number of deleted rows.
+        """
+        # Subquery: best embedding ID per canonical_name
+        # DISTINCT ON (canonical_name) picks the first row per group after ORDER BY
+        best_ids_subq = (
+            select(CatalogEmbedding.id)
+            .join(CatalogItem, CatalogEmbedding.catalog_item_id == CatalogItem.id)
+            .distinct(CatalogItem.canonical_name)
+            .order_by(
+                CatalogItem.canonical_name,
+                func.length(CatalogEmbedding.doc_text).desc(),
+            )
+        )
+        if game_id:
+            best_ids_subq = best_ids_subq.where(CatalogItem.game_id == game_id)
+        best_ids_subq = best_ids_subq.scalar_subquery()
+
+        # Delete all embeddings NOT in the best set
+        if game_id:
+            delete_stmt = (
+                delete(CatalogEmbedding)
+                .where(
+                    CatalogEmbedding.id.not_in(best_ids_subq),
+                    CatalogEmbedding.catalog_item_id.in_(
+                        select(CatalogItem.id).where(CatalogItem.game_id == game_id)
+                    ),
+                )
+            )
+        else:
+            delete_stmt = delete(CatalogEmbedding).where(
+                CatalogEmbedding.id.not_in(best_ids_subq)
+            )
+
+        result = await self.session.execute(delete_stmt)
+        await self.session.commit()
+        return result.rowcount
 
     async def get_item_by_id(self, item_id: UUID) -> CatalogItem | None:
         result = await self.session.execute(
@@ -121,11 +232,18 @@ class EmbeddingRepository:
         query_embedding: list[float],
         limit: int = 20,
         game_id: UUID | None = None,
+        min_similarity: float = 0.0,
     ) -> list[dict]:
         """Search for similar cards using cosine distance.
 
         Only one embedding per canonical_name exists in the DB
         (enforced by get_unindexed_items), so results are inherently unique.
+
+        Args:
+            query_embedding: Embedding vector for the search query
+            limit: Maximum number of results
+            game_id: Optional game UUID filter
+            min_similarity: Minimum similarity threshold (0.0-1.0). Results below this are filtered out.
         """
         from pgvector.sqlalchemy import Vector
 
@@ -144,6 +262,14 @@ class EmbeddingRepository:
 
         if game_id:
             stmt = stmt.where(CatalogItem.game_id == game_id)
+
+        # Filter by minimum similarity (distance = 1 - similarity)
+        if min_similarity > 0:
+            stmt = stmt.where(
+                CatalogEmbedding.embedding.cosine_distance(
+                    text(f"'{embedding_str}'::vector")
+                ) < (1.0 - min_similarity)
+            )
 
         stmt = stmt.order_by("distance").limit(limit)
         result = await self.session.execute(stmt)
@@ -171,11 +297,19 @@ class EmbeddingRepository:
         catalog_item_ids: list[UUID],
         limit: int = 20,
         game_id: UUID | None = None,
+        min_similarity: float = 0.0,
     ) -> list[dict]:
         """Search for similar cards within a specific set of catalog items.
 
         Same as semantic_search() but restricted to the given catalog_item_ids,
         so results only come from the user's collection.
+
+        Args:
+            query_embedding: Embedding vector for the search query
+            catalog_item_ids: List of catalog item UUIDs to search within
+            limit: Maximum number of results
+            game_id: Optional game UUID filter
+            min_similarity: Minimum similarity threshold (0.0-1.0). Results below this are filtered out.
         """
         if not catalog_item_ids:
             return []
@@ -200,6 +334,14 @@ class EmbeddingRepository:
 
         if game_id:
             stmt = stmt.where(CatalogItem.game_id == game_id)
+
+        # Filter by minimum similarity (distance = 1 - similarity)
+        if min_similarity > 0:
+            stmt = stmt.where(
+                CatalogEmbedding.embedding.cosine_distance(
+                    text(f"'{embedding_str}'::vector")
+                ) < (1.0 - min_similarity)
+            )
 
         stmt = stmt.order_by("distance").limit(limit)
         result = await self.session.execute(stmt)
