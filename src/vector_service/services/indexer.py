@@ -27,7 +27,23 @@ class VectorIndexer:
 
     # Type lines that carry no semantic meaning for search
     _JUNK_TYPE_LINES = frozenset({
+        # Non-game items
         "Card", "Card // Card", "Stickers", "Emblem // Card",
+        # Tokens
+        "Token", "Token Creature", "Token Artifact", "Token Enchantment",
+        "Token Land", "Token Planeswalker",
+        "Double-Faced Token", "Emblem", "Card // Token",
+        # Special items
+        "Adventure Card", "Dungeon Card", "Hero Card",
+        "Plane", "Phenomenon", "Scheme", "Vanguard",
+        # Generic/placeholder types
+        "Artifact — Contraption", "Artifact — Fortification",
+    })
+
+    # Layouts that are never actual play cards
+    _JUNK_LAYOUTS = frozenset({
+        "token", "emblem", "stickers", "double_faced_token",
+        "art_series", "planar", "scheme", "vanguard",
     })
 
     # Minimum doc_text length for a useful embedding.
@@ -37,13 +53,23 @@ class VectorIndexer:
     def _has_semantic_content(self, card: CatalogItem) -> bool:
         """Check if a card has enough content to produce a useful embedding.
 
-        Filters out ads, decklists, blank cards, checklists, bios,
+        Filters out tokens, emblems, ads, decklists, blank cards, checklists, bios,
         and other non-game entries whose embeddings pollute search.
         """
         type_line = card.type_line or ""
+        layout = card.attributes.get("layout", "")
 
-        # Junk type lines are never indexable (ads, decklists, checklists, bios)
+        # Junk layouts are never indexable
+        if layout.lower() in self._JUNK_LAYOUTS:
+            return False
+
+        # Junk type lines are never indexable (ads, decklists, checklists, bios, tokens)
         if type_line in self._JUNK_TYPE_LINES or not type_line:
+            return False
+
+        # Token detection by type_line content
+        type_lower = type_line.lower()
+        if type_lower.startswith("token") or "token" in type_lower:
             return False
 
         return True
@@ -51,31 +77,27 @@ class VectorIndexer:
     def build_document(self, card: CatalogItem) -> str | None:
         """Build a semantic text document from a card for embedding.
 
-        Focuses on mechanics-relevant content (type, mana, oracle text,
-        colors, P/T) to maximize semantic search quality. Name-based
-        search uses /search/by-translated-name instead.
+        PRIORITIZES IDENTITY OVER MENTION:
+        1. Type line first (most important for filtering)
+        2. Colors (critical for "blue cards" type queries)
+        3. Keywords (flying, haste, trample, etc.)
+        4. Mana cost
+        5. P/T for creatures
+        6. Cleaned oracle text (reduced, without card name mentions)
 
         Returns None for cards without meaningful semantic content
-        (ads, decklists, blank cards).
+        (tokens, emblems, ads, decklists, blank cards).
         """
         if not self._has_semantic_content(card):
             return None
 
         parts = []
 
-        # Type line — semantically useful ("Creature — Elf", "Instant")
+        # 1. Type line — most important for identity
         if card.type_line:
-            parts.append(card.type_line)
+            parts.append(f"Type: {card.type_line}")
 
-        # Mana cost — relevant for cost-based queries
-        if card.mana_cost:
-            parts.append(f"Mana: {card.mana_cost}")
-
-        # Oracle text — the core of semantic search
-        if card.oracle_text:
-            parts.append(card.oracle_text)
-
-        # Colors from attributes
+        # 2. Colors — critical for color-based queries
         colors = card.attributes.get("colors", [])
         if colors:
             color_names = {
@@ -85,11 +107,26 @@ class VectorIndexer:
             color_text = ", ".join(color_names.get(c, c) for c in colors)
             parts.append(f"Colors: {color_text}")
 
-        # Power/Toughness for creatures
+        # 3. Keywords — extracted from oracle_text and type_line
+        keywords = self._extract_keywords(card)
+        if keywords:
+            parts.append(f"Keywords: {', '.join(keywords)}")
+
+        # 4. Mana cost — relevant for cost-based queries
+        if card.mana_cost:
+            parts.append(f"Mana: {card.mana_cost}")
+
+        # 5. Power/Toughness for creatures
         power = card.attributes.get("power")
         toughness = card.attributes.get("toughness")
         if power is not None and toughness is not None:
-            parts.append(f"Power/Toughness: {power}/{toughness}")
+            parts.append(f"P/T: {power}/{toughness}")
+
+        # 6. Oracle text — cleaned and reduced
+        if card.oracle_text:
+            cleaned_oracle = self._clean_oracle_text(card.oracle_text, card.canonical_name)
+            if cleaned_oracle:
+                parts.append(cleaned_oracle)
 
         doc = "\n".join(parts)
 
@@ -98,6 +135,61 @@ class VectorIndexer:
             return None
 
         return doc
+
+    def _extract_keywords(self, card: CatalogItem) -> list[str]:
+        """Extract keyword abilities from card text and type_line."""
+        # Common MTG keywords
+        KEYWORDS = {
+            "flying", "haste", "trample", "vigilance", "deathtouch",
+            "lifelink", "first strike", "double strike", "reach",
+            "hexproof", "indestructible", "flash", "menace", "ward",
+            "protection", "prowess", "defender", "shadow", "fear",
+            "intimidate", "rush", "blitz", "cascade", "convoke",
+            "delve", "ferocious", "prowess", "raid", "surge",
+        }
+
+        found_keywords = set()
+
+        # Search in type_line
+        type_line = (card.type_line or "").lower()
+        for kw in KEYWORDS:
+            if kw in type_line:
+                found_keywords.add(kw.title())
+
+        # Search in oracle_text
+        oracle = (card.oracle_text or "").lower()
+        for kw in KEYWORDS:
+            if kw in oracle:
+                found_keywords.add(kw.title())
+
+        return sorted(found_keywords)
+
+    def _clean_oracle_text(self, oracle_text: str, card_name: str) -> str:
+        """Clean oracle text for embedding.
+
+        - Removes card name mentions (reduces noise for identity)
+        - Removes reminder text in parentheses
+        - Limits length to prevent oracle from dominating the embedding
+        """
+        import re
+
+        # Remove reminder text (parentheses)
+        cleaned = re.sub(r"\([^)]*\)", "", oracle_text)
+
+        # Remove card name mentions (case-insensitive)
+        if card_name:
+            # Escape special regex chars in card name
+            escaped_name = re.escape(card_name)
+            cleaned = re.sub(escaped_name, "this card", cleaned, flags=re.IGNORECASE)
+
+        # Remove excessive whitespace
+        cleaned = " ".join(cleaned.split())
+
+        # Limit length to prevent oracle from dominating (max ~500 chars)
+        if len(cleaned) > 500:
+            cleaned = cleaned[:500] + "..."
+
+        return cleaned.strip()
 
     def build_filters(self, card: CatalogItem) -> dict:
         """Build pre-computed filters for hybrid search."""
@@ -121,6 +213,21 @@ class VectorIndexer:
             filters["is_spell"] = True
         if "Land" in type_line:
             filters["is_land"] = True
+        if "Enchantment" in type_line:
+            filters["is_enchantment"] = True
+        if "Artifact" in type_line:
+            filters["is_artifact"] = True
+        if "Planeswalker" in type_line:
+            filters["is_planeswalker"] = True
+        if "Battle" in type_line:
+            filters["is_battle"] = True
+
+        # Add legal_in from Scryfall data
+        legalities = card.attributes.get("legalities", {})
+        if legalities:
+            legal_in = [fmt for fmt, status in legalities.items() if status == "legal"]
+            if legal_in:
+                filters["legal_in"] = legal_in
 
         return filters
 
