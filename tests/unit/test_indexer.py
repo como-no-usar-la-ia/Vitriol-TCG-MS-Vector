@@ -66,9 +66,10 @@ class TestBuildDocument:
         )
         doc = self.indexer.build_document(card)
 
-        assert "Tarmogoyf" in doc
+        # Card name is replaced with "this card" in oracle text
+        assert "this card's power" in doc
         assert "Creature" in doc
-        assert "Power/Toughness: */1+*" in doc
+        assert "P/T: */1+*" in doc
         assert "Green" in doc
 
     def test_colorless_card(self):
@@ -90,6 +91,7 @@ class TestBuildDocument:
             canonical_name="Baneslayer Angel",
             type_line="Creature — Angel",
             oracle_text="Flying, first strike, lifelink, protection from Demons and from Dragons",
+            mana_cost="{3}{W}{W}",
             attributes={
                 "colors": ["W"],
                 "keywords": ["Flying", "First strike", "Lifelink"],
@@ -99,12 +101,12 @@ class TestBuildDocument:
         )
         doc = self.indexer.build_document(card)
 
-        # Keywords come from oracle_text, not a separate Keywords: section
+        # Keywords are now extracted and added as a separate field
+        assert "Keywords:" in doc  # New behavior: keywords are extracted
         assert "flying" in doc.lower()
         assert "first strike" in doc.lower()
         assert "lifelink" in doc.lower()
-        assert "Keywords:" not in doc
-        assert "Palabras clave:" not in doc
+        assert "Creature" in doc
 
     def test_vanilla_land_returns_none(self):
         """Basic lands without oracle_text are too __REDACTADO_INTERNAL_API_SECRET__ for useful embeddings."""
@@ -254,4 +256,6 @@ class TestIndexBatch:
             assert call_args[0]["catalog_item_id"] == card.id
             assert call_args[0]["embedding"] == embedding
             assert call_args[0]["embedding_model"] == "bge-m3"
-            assert "Lightning Bolt" in call_args[0]["doc_text"]
+            # Card name is replaced with "this card" in oracle text
+            assert "this card deals 3 damage" in call_args[0]["doc_text"]
+            assert "Instant" in call_args[0]["doc_text"]
