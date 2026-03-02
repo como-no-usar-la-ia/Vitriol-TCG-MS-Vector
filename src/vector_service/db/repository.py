@@ -233,8 +233,9 @@ class EmbeddingRepository:
         limit: int = 20,
         game_id: UUID | None = None,
         min_similarity: float = 0.0,
+        filters: dict | None = None,
     ) -> list[dict]:
-        """Search for similar cards using cosine distance.
+        """Search for similar cards using cosine distance with optional pre-filters.
 
         Only one embedding per canonical_name exists in the DB
         (enforced by get_unindexed_items), so results are inherently unique.
@@ -244,9 +245,15 @@ class EmbeddingRepository:
             limit: Maximum number of results
             game_id: Optional game UUID filter
             min_similarity: Minimum similarity threshold (0.0-1.0). Results below this are filtered out.
+            filters: Optional pre-filters applied before vector search:
+                - colors: list[str] - Card colors (W,U,B,R,G,C)
+                - color_mode: str - "exact", "include", or "any"
+                - card_type: str - "creature", "instant", "sorcery", "land"
+                - min_cmc: float - Minimum CMC
+                - max_cmc: float - Maximum CMC
+                - set_code: str - Set code filter
+                - rarity: str - Rarity filter
         """
-        from pgvector.sqlalchemy import Vector
-
         embedding_str = "[" + ",".join(str(x) for x in query_embedding) + "]"
 
         stmt = (
@@ -262,6 +269,66 @@ class EmbeddingRepository:
 
         if game_id:
             stmt = stmt.where(CatalogItem.game_id == game_id)
+
+        # Apply pre-filters on JSONB column
+        if filters:
+            # Color filter
+            if filters.get("colors"):
+                colors = filters["colors"]
+                color_mode = filters.get("color_mode", "include")
+
+                if color_mode == "exact":
+                    # Must have exactly these colors
+                    stmt = stmt.where(
+                        CatalogEmbedding.filters["colors"].as_mro().eq(colors)
+                    )
+                elif color_mode == "include":
+                    # Must include all these colors
+                    for color in colors:
+                        stmt = stmt.where(
+                            CatalogEmbedding.filters["colors"].contains([color])
+                        )
+                # "any" mode: just having one of the colors is fine (no additional filter)
+
+            # Card type filter (using is_creature, is_spell, is_land flags)
+            card_type = filters.get("card_type")
+            if card_type:
+                type_mapping = {
+                    "creature": "is_creature",
+                    "instant": "is_spell",
+                    "sorcery": "is_spell",
+                    "land": "is_land",
+                    "spell": "is_spell",
+                }
+                type_flag = type_mapping.get(card_type.lower())
+                if type_flag:
+                    stmt = stmt.where(
+                        CatalogEmbedding.filters[type_flag].as_boolean() == True
+                    )
+
+            # CMC filters
+            if filters.get("min_cmc") is not None:
+                stmt = stmt.where(
+                    (CatalogEmbedding.filters["cmc"].as_float() >= filters["min_cmc"])
+                    | (CatalogEmbedding.filters["cmc"].is_(None))  # Allow null CMC
+                )
+            if filters.get("max_cmc") is not None:
+                stmt = stmt.where(
+                    (CatalogEmbedding.filters["cmc"].as_float() <= filters["max_cmc"])
+                    | (CatalogEmbedding.filters["cmc"].is_(None))
+                )
+
+            # Set code filter
+            if filters.get("set_code"):
+                stmt = stmt.where(
+                    CatalogEmbedding.filters["set_code"].as_string() == filters["set_code"].upper()
+                )
+
+            # Rarity filter
+            if filters.get("rarity"):
+                stmt = stmt.where(
+                    CatalogEmbedding.filters["rarity"].as_string() == filters["rarity"].lower()
+                )
 
         # Filter by minimum similarity (distance = 1 - similarity)
         if min_similarity > 0:

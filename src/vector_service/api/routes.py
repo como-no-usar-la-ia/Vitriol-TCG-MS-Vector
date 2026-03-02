@@ -41,6 +41,14 @@ class SemanticSearchRequest(BaseModel):
     limit: int = 20
     game_id: UUID | None = None
     min_similarity: float = Field(0.5, ge=0.0, le=1.0, description="Minimum similarity threshold")
+    # Pre-filters for semantic search (applied before vector search)
+    colors: list[str] | None = Field(None, description="Color filter (W,U,B,R,G,C)")
+    color_mode: str = Field("include", description="Color mode: exact, include, any")
+    card_type: str | None = Field(None, description="Filter by card type: creature, instant, sorcery, land, etc.")
+    min_cmc: float | None = Field(None, ge=0, le=20, description="Minimum CMC")
+    max_cmc: float | None = Field(None, ge=0, le=20, description="Maximum CMC")
+    set_code: str | None = Field(None, description="Filter by set code")
+    rarity: str | None = Field(None, description="Filter by rarity")
 
 
 class SemanticSearchResponse(BaseModel):
@@ -112,7 +120,15 @@ async def get_status(session: DbSessionDep):
 
 @router.post("/search", response_model=SemanticSearchResponse)
 async def semantic_search(request: SemanticSearchRequest, session: DbSessionDep):
-    """Semantic search using embeddings."""
+    """Semantic search using embeddings with optional pre-filters.
+
+    Filters are applied BEFORE the vector search to improve precision:
+    - colors: Filter by card colors (W,U,B,R,G,C)
+    - card_type: Filter by type (creature, instant, sorcery, land)
+    - min_cmc/max_cmc: Filter by converted mana cost
+    - set_code: Filter by set code
+    - rarity: Filter by rarity
+    """
     from vector_service.db.repository import EmbeddingRepository
     from vector_service.main import get_provider
 
@@ -134,12 +150,29 @@ async def semantic_search(request: SemanticSearchRequest, session: DbSessionDep)
 
     query_embedding = await provider.embed_single(sanitized_query)
 
+    # Build filters dict for repository
+    filters = {}
+    if request.colors:
+        filters["colors"] = request.colors
+        filters["color_mode"] = request.color_mode
+    if request.card_type:
+        filters["card_type"] = request.card_type
+    if request.min_cmc is not None:
+        filters["min_cmc"] = request.min_cmc
+    if request.max_cmc is not None:
+        filters["max_cmc"] = request.max_cmc
+    if request.set_code:
+        filters["set_code"] = request.set_code
+    if request.rarity:
+        filters["rarity"] = request.rarity
+
     repo = EmbeddingRepository(session)
     items = await repo.semantic_search(
         query_embedding=query_embedding,
         limit=request.limit,
         game_id=request.game_id,
         min_similarity=request.min_similarity,
+        filters=filters if filters else None,
     )
 
     # Format results to clearly mark as data
