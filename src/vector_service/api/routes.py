@@ -49,6 +49,7 @@ class SemanticSearchRequest(BaseModel):
     max_cmc: float | None = Field(None, ge=0, le=20, description="Maximum CMC")
     set_code: str | None = Field(None, description="Filter by set code")
     rarity: str | None = Field(None, description="Filter by rarity")
+    legal_in: list[str] | None = Field(None, description="Filter by format legality (e.g., ['standard', 'modern'])")
 
 
 class SemanticSearchResponse(BaseModel):
@@ -165,6 +166,8 @@ async def semantic_search(request: SemanticSearchRequest, session: DbSessionDep)
         filters["set_code"] = request.set_code
     if request.rarity:
         filters["rarity"] = request.rarity
+    if request.legal_in:
+        filters["legal_in"] = request.legal_in
 
     repo = EmbeddingRepository(session)
     items = await repo.semantic_search(

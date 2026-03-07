@@ -330,6 +330,13 @@ class EmbeddingRepository:
                     CatalogEmbedding.filters["rarity"].as_string() == filters["rarity"].lower()
                 )
 
+            # Format legality filter
+            if filters.get("legal_in"):
+                for fmt in filters["legal_in"]:
+                    stmt = stmt.where(
+                        CatalogEmbedding.filters["legal_in"].contains([fmt])
+                    )
+
         # Filter by minimum similarity (distance = 1 - similarity)
         if min_similarity > 0:
             stmt = stmt.where(

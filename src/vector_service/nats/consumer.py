@@ -33,6 +33,7 @@ class CatalogResolvedConsumer:
         self._running = False
         self._messages_processed = 0
         self._messages_failed = 0
+        self._game_registry: dict = {}
 
     async def start(self) -> None:
         """Start the consumer."""
@@ -53,6 +54,15 @@ class CatalogResolvedConsumer:
             stream=STREAM,
             config=config,
         )
+
+        # Cargar registry de juegos una vez al inicio para el dispatch del builder
+        from sqlalchemy import select as sa_select
+        from vector_service.db.models import Game
+        async with get_db_session() as session:
+            result = await session.execute(sa_select(Game))
+            games = result.scalars().all()
+            self._game_registry = {g.id: g.code for g in games}
+        logger.info(f"Game registry loaded: {len(self._game_registry)} games")
 
         self._running = True
         logger.info(f"Consumer started for {SUBJECT} (stream: {STREAM})")
@@ -135,6 +145,7 @@ class CatalogResolvedConsumer:
 
                 indexer = VectorIndexer(
                     provider=provider,
+                    game_registry=self._game_registry,
                     batch_size=1,
                     db_batch_size=settings.index_db_batch_size,
                 )

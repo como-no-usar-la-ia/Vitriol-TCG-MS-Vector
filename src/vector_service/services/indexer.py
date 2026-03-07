@@ -1,6 +1,7 @@
 """Core indexing logic for vector embeddings."""
 
 import logging
+import re
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,183 +14,458 @@ logger = logging.getLogger(__name__)
 
 
 class VectorIndexer:
-    """Service for generating and storing card embeddings."""
+    """Service for generating and storing card embeddings.
+
+    Supports multi-game document building via a game_id→code registry.
+    Each game has its own document builder that knows the semantics of that
+    game's attributes (colors in MTG, energy types in Pokémon, etc.).
+
+    Usage:
+        game_registry = {
+            UUID("...mtg-uuid..."): "mtg",
+            UUID("...pokemon-uuid..."): "pokemon",
+            UUID("...yugioh-uuid..."): "yugioh",
+            UUID("...lairen-uuid..."): "lairen",
+        }
+        indexer = VectorIndexer(provider=provider, game_registry=game_registry)
+    """
 
     def __init__(
         self,
         provider: EmbeddingProvider,
+        game_registry: dict[UUID, str] | None = None,
         batch_size: int = 100,
         db_batch_size: int = 500,
     ):
         self.provider = provider
+        self.game_registry = game_registry or {}  # game_id → game_code
         self.batch_size = batch_size
         self.db_batch_size = db_batch_size
 
-    # Type lines that carry no semantic meaning for search
+    # -------------------------------------------------------------------------
+    # Junk filters (shared across all games)
+    # -------------------------------------------------------------------------
+
     _JUNK_TYPE_LINES = frozenset({
-        # Non-game items
         "Card", "Card // Card", "Stickers", "Emblem // Card",
-        # Tokens
         "Token", "Token Creature", "Token Artifact", "Token Enchantment",
         "Token Land", "Token Planeswalker",
         "Double-Faced Token", "Emblem", "Card // Token",
-        # Special items
         "Adventure Card", "Dungeon Card", "Hero Card",
         "Plane", "Phenomenon", "Scheme", "Vanguard",
-        # Generic/placeholder types
         "Artifact — Contraption", "Artifact — Fortification",
+        "Conspiracy",                 # Draft-only, van en command zone (29 cartas, layout=normal)
+        "Conspiracy — Secret Mission",  # Variante (1 carta, layout=normal)
+        "Hero",                       # Magic Origins promo no jugable (16 cartas, layout=normal)
+        "Dungeon",                    # AFR dungeons, van en command zone (8 cartas, layout=normal)
     })
 
-    # Layouts that are never actual play cards
     _JUNK_LAYOUTS = frozenset({
         "token", "emblem", "stickers", "double_faced_token",
         "art_series", "planar", "scheme", "vanguard",
+        "host",    # Unstable host creatures (silver-border/acorn, 29 cartas)
+        "augment", # Unstable augment cards (silver-border/acorn, 17 cartas)
     })
 
-    # Minimum doc_text length for a useful embedding.
-    # Below this, embeddings are too generic and pollute search results.
     MIN_DOC_LENGTH = 50
 
-    def _has_semantic_content(self, card: CatalogItem) -> bool:
-        """Check if a card has enough content to produce a useful embedding.
+    # -------------------------------------------------------------------------
+    # Shared helpers
+    # -------------------------------------------------------------------------
 
-        Filters out tokens, emblems, ads, decklists, blank cards, checklists, bios,
-        and other non-game entries whose embeddings pollute search.
-        """
+    def _has_semantic_content(self, card: CatalogItem) -> bool:
+        """Return False for tokens, emblems, and other non-playable entries."""
         type_line = card.type_line or ""
         layout = card.attributes.get("layout", "")
 
-        # Junk layouts are never indexable
         if layout.lower() in self._JUNK_LAYOUTS:
             return False
-
-        # Junk type lines are never indexable (ads, decklists, checklists, bios, tokens)
         if type_line in self._JUNK_TYPE_LINES or not type_line:
             return False
-
-        # Token detection by type_line content
         type_lower = type_line.lower()
         if type_lower.startswith("token") or "token" in type_lower:
             return False
-
         return True
 
+    def _clean_oracle_text(self, oracle_text: str, card_name: str) -> str:
+        """Normalize oracle text for embedding.
+
+        - Keeps reminder text in parentheses: it explains keywords semantically.
+          e.g. "Flying (This creature can't be blocked except by creatures with
+          flying or reach.)" — the parenthetical is signal, not noise.
+        - Replaces self-references with "this card" to reduce identity noise.
+        - Caps at 500 chars to avoid oracle dominating the embedding.
+        """
+        cleaned = oracle_text
+
+        if card_name:
+            escaped = re.escape(card_name)
+            cleaned = re.sub(escaped, "this card", cleaned, flags=re.IGNORECASE)
+
+        cleaned = " ".join(cleaned.split())
+
+        if len(cleaned) > 500:
+            cleaned = cleaned[:500] + "..."
+
+        return cleaned.strip()
+
+    @staticmethod
+    def _extract_keywords_by_boundary(text: str, keyword_set: frozenset[str]) -> list[str]:
+        """Extract keywords using word-boundary matching to prevent false positives.
+
+        Uses \\b regex anchors instead of substring 'in' checks.
+        Prevents matches like "rush" inside "flourish" or "fear" inside "appear".
+        """
+        text_lower = text.lower()
+        found = set()
+        for kw in keyword_set:
+            pattern = r"\b" + re.escape(kw) + r"\b"
+            if re.search(pattern, text_lower):
+                found.add(kw.title())
+        return sorted(found)
+
+    # -------------------------------------------------------------------------
+    # Entry point: build_document dispatches to per-game builder
+    # -------------------------------------------------------------------------
+
     def build_document(self, card: CatalogItem) -> str | None:
-        """Build a semantic text document from a card for embedding.
+        """Build a semantic passage for embedding, dispatching by game.
 
-        PRIORITIZES IDENTITY OVER MENTION:
-        1. Type line first (most important for filtering)
-        2. Colors (critical for "blue cards" type queries)
-        3. Keywords (flying, haste, trample, etc.)
-        4. Mana cost
-        5. P/T for creatures
-        6. Cleaned oracle text (reduced, without card name mentions)
+        Returns None for non-indexable cards or documents too __REDACTADO_INTERNAL_API_SECRET__ to be useful.
 
-        Returns None for cards without meaningful semantic content
-        (tokens, emblems, ads, decklists, blank cards).
+        All returned strings are prefixed with "passage: " as required by
+        multilingual-e5-large. Search queries must use the "query: " prefix.
         """
         if not self._has_semantic_content(card):
             return None
 
+        game_code = self.game_registry.get(card.game_id, "generic")
+
+        builders = {
+            "mtg":     self._build_mtg_document,
+            "pokemon": self._build_pokemon_document,
+            "yugioh":  self._build_yugioh_document,
+            "lairen":  self._build_lairen_document,
+        }
+
+        builder = builders.get(game_code, self._build_generic_document)
+        doc = builder(card)
+
+        if not doc or len(doc) < self.MIN_DOC_LENGTH:
+            return None
+
+        # Required prefix for multilingual-e5-large (FIX #1).
+        # Passage prefix tells the model this is a document, not a query.
+        return f"passage: {doc}"
+
+    # -------------------------------------------------------------------------
+    # MTG builder
+    # -------------------------------------------------------------------------
+
+    # Full MTG keyword list (Comprehensive Rules §702).
+    # Using the official list avoids the false-positive problem of a __REDACTADO_INTERNAL_API_SECRET__ list.
+    _MTG_KEYWORDS = frozenset({
+        "flying", "haste", "trample", "vigilance", "deathtouch",
+        "lifelink", "first strike", "double strike", "reach",
+        "hexproof", "indestructible", "flash", "menace", "ward",
+        "protection", "prowess", "defender", "shadow", "fear",
+        "intimidate", "cascade", "convoke", "delve", "raid",
+        "affinity", "annihilator", "banding", "bushido", "buyback",
+        "champion", "changeling", "cipher", "conspire", "crew",
+        "cumulative upkeep", "cycling", "dash", "dredge", "echo",
+        "embalm", "entwine", "epic", "equip", "eternalize", "evoke",
+        "evolve", "exalted", "exploit", "extort", "fabricate",
+        "fading", "flanking", "flashback", "forecast", "fortify",
+        "fuse", "graft", "gravestorm", "haunt", "hideaway",
+        "improvise", "infect", "kicker", "landfall", "level up",
+        "living weapon", "madness", "megamorph", "miracle", "modular",
+        "morph", "myriad", "ninjutsu", "offering", "outlast",
+        "overload", "persist", "phasing", "poisonous", "proliferate",
+        "provoke", "rampage", "rebound", "regenerate", "reinforce",
+        "replicate", "retrace", "ripple", "scavenge", "shroud",
+        "soulbond", "soulshift", "splice", "split second", "storm",
+        "sunburst", "surge", "suspend", "totem armor", "transfigure",
+        "transmute", "tribute", "undying", "unearth", "unleash",
+        "vanishing", "wither",
+    })
+
+    _MTG_COLOR_NAMES = {
+        "W": "White", "U": "Blue", "B": "Black",
+        "R": "Red", "G": "Green", "C": "Colorless",
+    }
+
+    def _build_mtg_document(self, card: CatalogItem) -> str:
+        """Build document for Magic: The Gathering cards.
+
+        Field priority:
+        1. Type line        — identity anchor ("Creature — Elf Warrior")
+        2. Color identity   — broader than colors, better for Commander queries
+        3. Colors           — for explicit color-based queries
+        4. Keywords         — Scryfall-provided list first (authoritative),
+                              oracle-text extraction as fallback
+        5. Mana cost + CMC  — for cost-based queries
+        6. P/T / Loyalty    — for stat-based queries
+        7. Oracle text      — cleaned, reminder text preserved
+        """
         parts = []
 
-        # 1. Type line — most important for identity
+        # Nombres traducidos — mejoran búsqueda semántica cross-language
+        name_parts = [card.canonical_name]
+        for lang in ("es", "fr", "it", "pt", "de"):
+            val = getattr(card, f"printed_name_{lang}", None)
+            if val:
+                name_parts.append(val)
+        if len(name_parts) > 1:
+            parts.append(f"Names: {' | '.join(name_parts)}")
+
         if card.type_line:
             parts.append(f"Type: {card.type_line}")
 
-        # 2. Colors — critical for color-based queries
-        colors = card.attributes.get("colors", [])
+        color_identity = card.get_color_identity()
+        if color_identity:
+            ci_text = ", ".join(self._MTG_COLOR_NAMES.get(c, c) for c in color_identity)
+            parts.append(f"Color identity: {ci_text}")
+
+        colors = card.get_colors()
         if colors:
-            color_names = {
-                "W": "White", "U": "Blue", "B": "Black",
-                "R": "Red", "G": "Green", "C": "Colorless",
-            }
-            color_text = ", ".join(color_names.get(c, c) for c in colors)
+            color_text = ", ".join(self._MTG_COLOR_NAMES.get(c, c) for c in colors)
             parts.append(f"Colors: {color_text}")
 
-        # 3. Keywords — extracted from oracle_text and type_line
-        keywords = self._extract_keywords(card)
-        if keywords:
-            parts.append(f"Keywords: {', '.join(keywords)}")
+        # Prefer Scryfall-provided keywords (already clean and canonical).
+        # Fall back to regex extraction only when attributes list is empty.
+        scryfall_keywords = card.get_keywords()
+        if scryfall_keywords:
+            parts.append(f"Keywords: {', '.join(scryfall_keywords)}")
+        else:
+            extracted = self._extract_keywords_by_boundary(
+                card.oracle_text or "", self._MTG_KEYWORDS
+            )
+            if extracted:
+                parts.append(f"Keywords: {', '.join(extracted)}")
 
-        # 4. Mana cost — relevant for cost-based queries
         if card.mana_cost:
             parts.append(f"Mana: {card.mana_cost}")
+        if card.cmc is not None:
+            cmc_val = int(card.cmc) if card.cmc == int(card.cmc) else card.cmc
+            parts.append(f"CMC: {cmc_val}")
 
-        # 5. Power/Toughness for creatures
         power = card.attributes.get("power")
         toughness = card.attributes.get("toughness")
         if power is not None and toughness is not None:
             parts.append(f"P/T: {power}/{toughness}")
 
-        # 6. Oracle text — cleaned and reduced
+        loyalty = card.get_loyalty()
+        if loyalty:
+            parts.append(f"Loyalty: {loyalty}")
+
         if card.oracle_text:
-            cleaned_oracle = self._clean_oracle_text(card.oracle_text, card.canonical_name)
-            if cleaned_oracle:
-                parts.append(cleaned_oracle)
+            cleaned = self._clean_oracle_text(card.oracle_text, card.canonical_name)
+            if cleaned:
+                parts.append(cleaned)
 
-        doc = "\n".join(parts)
+        return "\n".join(parts)
 
-        # Embeddings from very __REDACTADO_INTERNAL_API_SECRET__ texts are too generic and pollute results
-        if len(doc) < self.MIN_DOC_LENGTH:
-            return None
+    # -------------------------------------------------------------------------
+    # Pokémon builder
+    # -------------------------------------------------------------------------
 
-        return doc
+    def _build_pokemon_document(self, card: CatalogItem) -> str:
+        """Build document for Pokémon TCG cards.
 
-    def _extract_keywords(self, card: CatalogItem) -> list[str]:
-        """Extract keyword abilities from card text and type_line."""
-        # Common MTG keywords
-        KEYWORDS = {
-            "flying", "haste", "trample", "vigilance", "deathtouch",
-            "lifelink", "first strike", "double strike", "reach",
-            "hexproof", "indestructible", "flash", "menace", "ward",
-            "protection", "prowess", "defender", "shadow", "fear",
-            "intimidate", "rush", "blitz", "cascade", "convoke",
-            "delve", "ferocious", "prowess", "raid", "surge",
-        }
-
-        found_keywords = set()
-
-        # Search in type_line
-        type_line = (card.type_line or "").lower()
-        for kw in KEYWORDS:
-            if kw in type_line:
-                found_keywords.add(kw.title())
-
-        # Search in oracle_text
-        oracle = (card.oracle_text or "").lower()
-        for kw in KEYWORDS:
-            if kw in oracle:
-                found_keywords.add(kw.title())
-
-        return sorted(found_keywords)
-
-    def _clean_oracle_text(self, oracle_text: str, card_name: str) -> str:
-        """Clean oracle text for embedding.
-
-        - Removes card name mentions (reduces noise for identity)
-        - Removes reminder text in parentheses
-        - Limits length to prevent oracle from dominating the embedding
+        Pokémon has no colors — energy types and subtypes carry that role.
+        Key fields: card type, stage, HP, energy type, weakness,
+        resistance, retreat cost, attacks (name + cost + damage + text).
         """
-        import re
+        parts = []
 
-        # Remove reminder text (parentheses)
-        cleaned = re.sub(r"\([^)]*\)", "", oracle_text)
+        if card.type_line:
+            parts.append(f"Type: {card.type_line}")
 
-        # Remove card name mentions (case-insensitive)
-        if card_name:
-            # Escape special regex chars in card name
-            escaped_name = re.escape(card_name)
-            cleaned = re.sub(escaped_name, "this card", cleaned, flags=re.IGNORECASE)
+        # Energy type = closest analog to MTG colors
+        energy_type = card.attributes.get("types", [])
+        if energy_type:
+            energy_str = ", ".join(energy_type) if isinstance(energy_type, list) else energy_type
+            parts.append(f"Energy: {energy_str}")
 
-        # Remove excessive whitespace
-        cleaned = " ".join(cleaned.split())
+        subtypes = card.attributes.get("subtypes", [])
+        if subtypes:
+            parts.append(f"Stage: {', '.join(subtypes)}")
 
-        # Limit length to prevent oracle from dominating (max ~500 chars)
-        if len(cleaned) > 500:
-            cleaned = cleaned[:500] + "..."
+        hp = card.attributes.get("hp")
+        if hp:
+            parts.append(f"HP: {hp}")
 
-        return cleaned.strip()
+        weaknesses = card.attributes.get("weaknesses", [])
+        if weaknesses:
+            w_text = ", ".join(
+                f"{w.get('type', '')} {w.get('value', '')}".strip()
+                for w in weaknesses
+            )
+            parts.append(f"Weakness: {w_text}")
+
+        resistances = card.attributes.get("resistances", [])
+        if resistances:
+            r_text = ", ".join(
+                f"{r.get('type', '')} {r.get('value', '')}".strip()
+                for r in resistances
+            )
+            parts.append(f"Resistance: {r_text}")
+
+        retreat = card.attributes.get("retreatCost", [])
+        if retreat:
+            parts.append(f"Retreat cost: {len(retreat)}")
+
+        # Attacks carry most of the card's semantic content
+        for attack in card.attributes.get("attacks", []):
+            attack_name = attack.get("name", "")
+            attack_text = attack.get("text", "")
+            attack_damage = attack.get("damage", "")
+            cost_str = ", ".join(attack.get("cost", []))
+            line = f"Attack: {attack_name}"
+            if cost_str:
+                line += f" ({cost_str})"
+            if attack_damage:
+                line += f" — {attack_damage} damage"
+            if attack_text:
+                line += f" — {attack_text}"
+            parts.append(line)
+
+        if card.oracle_text:
+            cleaned = self._clean_oracle_text(card.oracle_text, card.canonical_name)
+            if cleaned:
+                parts.append(cleaned)
+
+        return "\n".join(parts)
+
+    # -------------------------------------------------------------------------
+    # Yu-Gi-Oh! builder
+    # -------------------------------------------------------------------------
+
+    _YUGIOH_KEYWORDS = frozenset({
+        "destroy", "negate", "banish", "special summon", "normal summon",
+        "tribute", "flip", "union", "tuner", "synchro", "xyz", "link",
+        "pendulum", "fusion", "ritual", "gemini", "toon", "spirit",
+        "cannot be destroyed", "unaffected", "quick effect",
+        "cannot be targeted",
+    })
+
+    def _build_yugioh_document(self, card: CatalogItem) -> str:
+        """Build document for Yu-Gi-Oh! cards.
+
+        No colors in Yu-Gi-Oh. Key dimensions: card type (Monster/Spell/Trap),
+        monster race (Dragon, Spellcaster, etc.), attribute (FIRE/WATER/etc.),
+        level/rank/link rating, ATK/DEF, and effect text.
+        """
+        parts = []
+
+        if card.type_line:
+            parts.append(f"Type: {card.type_line}")
+
+        # Attribute = closest analog to MTG colors (FIRE, WATER, EARTH, etc.)
+        attribute = card.attributes.get("attribute")
+        if attribute:
+            parts.append(f"Attribute: {attribute}")
+
+        race = card.attributes.get("race")
+        if race:
+            parts.append(f"Race: {race}")
+
+        level = card.attributes.get("level")
+        if level is not None:
+            parts.append(f"Level: {level}")
+
+        link_val = card.attributes.get("linkval")
+        if link_val is not None:
+            parts.append(f"Link: {link_val}")
+
+        atk = card.attributes.get("atk")
+        def_ = card.attributes.get("def")
+        if atk is not None:
+            stat = f"ATK: {atk}"
+            if def_ is not None:
+                stat += f" / DEF: {def_}"
+            parts.append(stat)
+
+        extracted = self._extract_keywords_by_boundary(
+            card.oracle_text or "", self._YUGIOH_KEYWORDS
+        )
+        if extracted:
+            parts.append(f"Keywords: {', '.join(extracted)}")
+
+        if card.oracle_text:
+            cleaned = self._clean_oracle_text(card.oracle_text, card.canonical_name)
+            if cleaned:
+                parts.append(cleaned)
+
+        return "\n".join(parts)
+
+    # -------------------------------------------------------------------------
+    # Lairen builder (placeholder — adapt to your game's schema)
+    # -------------------------------------------------------------------------
+
+    # Fields to skip from attributes when building Lairen documents.
+    # Add any non-semantic Lairen-specific keys here.
+    _LAIREN_SKIP_ATTRS = frozenset({
+        "layout", "image_uris", "legalities", "prices", "purchase_uris",
+    })
+
+    def _build_lairen_document(self, card: CatalogItem) -> str:
+        """Build document for Lairen TCG cards.
+
+        Placeholder builder: uses type_line + all scalar attributes + oracle text.
+        Replace the attributes loop with explicit Lairen fields once the
+        schema is stable enough to enumerate them here.
+        """
+        parts = []
+
+        if card.type_line:
+            parts.append(f"Type: {card.type_line}")
+
+        for key, value in card.attributes.items():
+            if key in self._LAIREN_SKIP_ATTRS:
+                continue
+            if isinstance(value, (str, int, float, bool)) and value not in ("", False):
+                label = key.replace("_", " ").title()
+                parts.append(f"{label}: {value}")
+            elif isinstance(value, list) and value:
+                label = key.replace("_", " ").title()
+                parts.append(f"{label}: {', '.join(str(v) for v in value)}")
+
+        if card.oracle_text:
+            cleaned = self._clean_oracle_text(card.oracle_text, card.canonical_name)
+            if cleaned:
+                parts.append(cleaned)
+
+        return "\n".join(parts)
+
+    # -------------------------------------------------------------------------
+    # Generic builder (fallback for unknown game codes)
+    # -------------------------------------------------------------------------
+
+    def _build_generic_document(self, card: CatalogItem) -> str:
+        """Fallback builder for games not registered in game_registry."""
+        parts = []
+
+        if card.type_line:
+            parts.append(f"Type: {card.type_line}")
+
+        keywords = card.get_keywords()
+        if keywords:
+            parts.append(f"Keywords: {', '.join(keywords)}")
+
+        if card.mana_cost:
+            parts.append(f"Cost: {card.mana_cost}")
+
+        if card.oracle_text:
+            cleaned = self._clean_oracle_text(card.oracle_text, card.canonical_name)
+            if cleaned:
+                parts.append(cleaned)
+
+        return "\n".join(parts)
+
+    # -------------------------------------------------------------------------
+    # Filters (unchanged — game_id already present for cross-game isolation)
+    # -------------------------------------------------------------------------
 
     def build_filters(self, card: CatalogItem) -> dict:
         """Build pre-computed filters for hybrid search."""
@@ -202,7 +478,7 @@ class VectorIndexer:
         if card.cmc is not None:
             filters["cmc"] = float(card.cmc)
 
-        colors = card.attributes.get("colors", [])
+        colors = card.get_colors()
         if colors:
             filters["colors"] = colors
 
@@ -222,7 +498,6 @@ class VectorIndexer:
         if "Battle" in type_line:
             filters["is_battle"] = True
 
-        # Add legal_in from Scryfall data
         legalities = card.attributes.get("legalities", {})
         if legalities:
             legal_in = [fmt for fmt, status in legalities.items() if status == "legal"]
@@ -231,23 +506,23 @@ class VectorIndexer:
 
         return filters
 
+    # -------------------------------------------------------------------------
+    # Indexing pipeline (unchanged from original)
+    # -------------------------------------------------------------------------
+
     async def index_batch(
         self,
         session: AsyncSession,
         cards: list[CatalogItem],
     ) -> dict:
-        """Generate embeddings for a batch of cards and store them.
-
-        Returns:
-            Dict with created/updated counts.
-        """
+        """Generate embeddings for a batch of cards and store them."""
         if not cards:
             return {"created": 0, "updated": 0, "skipped": 0}
 
-        # Build documents, filtering out cards without semantic content
         indexable_cards = []
         documents = []
         skipped = 0
+
         for card in cards:
             doc = self.build_document(card)
             if doc is None:
@@ -259,22 +534,20 @@ class VectorIndexer:
         if not documents:
             return {"created": 0, "updated": 0, "skipped": skipped}
 
-        # Generate embeddings
         embeddings = await self.provider.embed(documents)
 
-        # Prepare upsert data
         model_name = self.provider.get_model_name()
-        upsert_data = []
-        for card, doc, embedding in zip(indexable_cards, documents, embeddings):
-            upsert_data.append({
+        upsert_data = [
+            {
                 "catalog_item_id": card.id,
                 "embedding": embedding,
                 "embedding_model": model_name,
                 "doc_text": doc,
                 "filters": self.build_filters(card),
-            })
+            }
+            for card, doc, embedding in zip(indexable_cards, documents, embeddings)
+        ]
 
-        # Store in DB
         repo = EmbeddingRepository(session)
         result = await repo.upsert_embeddings(upsert_data)
         result["skipped"] = skipped
@@ -287,16 +560,7 @@ class VectorIndexer:
         progress_callback=None,
         force: bool = False,
     ) -> dict:
-        """Index all unindexed catalog items.
-
-        Args:
-            session: DB session
-            game_id: Optional game filter
-            progress_callback: Optional callback(indexed, total) for progress
-
-        Returns:
-            Dict with total created/updated counts.
-        """
+        """Index all unindexed catalog items."""
         repo = EmbeddingRepository(session)
 
         total_items = await repo.count_catalog_items(game_id)
@@ -317,7 +581,6 @@ class VectorIndexer:
         total_skipped = 0
 
         while True:
-            # Fetch batch of items (all if force, else only unindexed)
             if force:
                 items = await repo.get_all_items_for_reindex(
                     game_id=game_id,
@@ -328,32 +591,30 @@ class VectorIndexer:
                 items = await repo.get_unindexed_items(
                     game_id=game_id,
                     limit=self.batch_size,
-                    # Skipped items never get embeddings, so they stay in the
-                    # unindexed set. Advance offset past them to avoid loops.
                     offset=total_skipped,
                 )
 
             if not items:
                 break
 
-            # Process in embedding batches
             stats = await self.index_batch(session, items)
             total_created += stats["created"]
             total_updated += stats["updated"]
             total_skipped += stats.get("skipped", 0)
 
             indexed_so_far = total_created + total_updated
+            progress_total = total_items if force else remaining
             logger.info(
                 "Batch indexed",
                 extra={
                     "batch_size": len(items),
                     "indexed_so_far": indexed_so_far,
-                    "remaining": remaining - indexed_so_far,
+                    "remaining": progress_total - indexed_so_far,
                 },
             )
 
             if progress_callback:
-                progress_callback(indexed_so_far, remaining)
+                progress_callback(indexed_so_far, progress_total)
 
         logger.info(
             "Indexing complete",

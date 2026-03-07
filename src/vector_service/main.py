@@ -188,13 +188,19 @@ def index_all(game: str | None, batch_size: int | None, force: bool):
         provider = _init_provider()
         bs = batch_size or settings.index_batch_size
 
-        indexer = VectorIndexer(
-            provider=provider,
-            batch_size=bs,
-            db_batch_size=settings.index_db_batch_size,
-        )
-
         async with get_db_session() as session:
+            # Cargar registry de juegos para el dispatch del builder
+            games_result = await session.execute(select(Game))
+            all_games = games_result.scalars().all()
+            game_registry = {g.id: g.code for g in all_games}
+
+            indexer = VectorIndexer(
+                provider=provider,
+                game_registry=game_registry,
+                batch_size=bs,
+                db_batch_size=settings.index_db_batch_size,
+            )
+
             game_id = None
             if game:
                 result = await session.execute(select(Game).where(Game.code == game))
@@ -273,21 +279,29 @@ def index_card(card_id: str):
     """Index a single card by UUID."""
 
     async def do_index():
+        from vector_service.db.models import Game
         from vector_service.services.indexer import VectorIndexer
 
         provider = _init_provider()
 
-        indexer = VectorIndexer(
-            provider=provider,
-            batch_size=1,
-        )
+        try:
+            uuid = UUID(card_id)
+        except ValueError:
+            click.echo(f"Invalid UUID: {card_id}")
+            return
 
         async with get_db_session() as session:
-            try:
-                uuid = UUID(card_id)
-            except ValueError:
-                click.echo(f"Invalid UUID: {card_id}")
-                return
+            # Cargar registry de juegos para el dispatch del builder
+            games_result = await session.execute(select(Game))
+            all_games = games_result.scalars().all()
+            game_registry = {g.id: g.code for g in all_games}
+
+            indexer = VectorIndexer(
+                provider=provider,
+                game_registry=game_registry,
+                batch_size=1,
+                db_batch_size=settings.index_db_batch_size,
+            )
 
             try:
                 stats = await indexer.index_card(session, uuid)

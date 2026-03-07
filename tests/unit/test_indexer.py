@@ -3,16 +3,19 @@
 import pytest
 from datetime import date, datetime, UTC
 from unittest.mock import AsyncMock, MagicMock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from vector_service.services.indexer import VectorIndexer
+
+# UUID fijo para simular el juego MTG en los tests
+MTG_GAME_ID = UUID("aaaaaaaa-0000-0000-0000-000000000001")
 
 
 def _make_card(**overrides):
     """Create a mock CatalogItem."""
     card = MagicMock()
     card.id = overrides.get("id", uuid4())
-    card.game_id = overrides.get("game_id", uuid4())
+    card.game_id = overrides.get("game_id", MTG_GAME_ID)
     card.canonical_name = overrides.get("canonical_name", "Lightning Bolt")
     card.set_code = overrides.get("set_code", "LEA")
     card.collector_number = overrides.get("collector_number", "161")
@@ -21,7 +24,8 @@ def _make_card(**overrides):
     card.oracle_text = overrides.get("oracle_text", "Lightning Bolt deals 3 damage to any target.")
     card.mana_cost = overrides.get("mana_cost", "{R}")
     card.cmc = overrides.get("cmc", 1.0)
-    card.attributes = overrides.get("attributes", {"colors": ["R"], "keywords": []})
+    attrs = overrides.get("attributes", {"colors": ["R"], "keywords": []})
+    card.attributes = attrs
     card.image_uri = overrides.get("image_uri", "https://example.com/bolt.jpg")
     card.released_at = overrides.get("released_at", date(1993, 8, 5))
     card.is_reprint = overrides.get("is_reprint", False)
@@ -30,6 +34,11 @@ def _make_card(**overrides):
     card.printed_name_it = overrides.get("printed_name_it", None)
     card.printed_name_pt = overrides.get("printed_name_pt", None)
     card.printed_name_de = overrides.get("printed_name_de", None)
+    # Configurar métodos del modelo para que devuelvan valores reales
+    card.get_colors.return_value = attrs.get("colors", [])
+    card.get_color_identity.return_value = attrs.get("color_identity", attrs.get("colors", []))
+    card.get_keywords.return_value = attrs.get("keywords", [])
+    card.get_loyalty.return_value = attrs.get("loyalty")
     return card
 
 
@@ -40,7 +49,10 @@ class TestBuildDocument:
         self.provider = MagicMock()
         self.provider.get_model_name.return_value = "test-model"
         self.provider.get_dimensions.return_value = 1024
-        self.indexer = VectorIndexer(provider=self.provider)
+        self.indexer = VectorIndexer(
+            provider=self.provider,
+            game_registry={MTG_GAME_ID: "mtg"},
+        )
 
     def test_basic_document(self):
         card = _make_card()
@@ -172,7 +184,10 @@ class TestBuildFilters:
 
     def setup_method(self):
         self.provider = MagicMock()
-        self.indexer = VectorIndexer(provider=self.provider)
+        self.indexer = VectorIndexer(
+            provider=self.provider,
+            game_registry={MTG_GAME_ID: "mtg"},
+        )
 
     def test_basic_filters(self):
         card = _make_card()
@@ -206,7 +221,7 @@ class TestIndexBatch:
     @pytest.mark.asyncio
     async def test_empty_batch(self):
         provider = MagicMock()
-        indexer = VectorIndexer(provider=provider)
+        indexer = VectorIndexer(provider=provider, game_registry={MTG_GAME_ID: "mtg"})
 
         session = AsyncMock()
         result = await indexer.index_batch(session, [])
@@ -217,7 +232,7 @@ class TestIndexBatch:
         provider = AsyncMock()
         provider.embed = AsyncMock(return_value=[[0.1] * 1024])
         provider.get_model_name.return_value = "test-model"
-        indexer = VectorIndexer(provider=provider)
+        indexer = VectorIndexer(provider=provider, game_registry={MTG_GAME_ID: "mtg"})
 
         card = _make_card()
 
@@ -239,7 +254,7 @@ class TestIndexBatch:
         embedding = [0.5] * 1024
         provider.embed = AsyncMock(return_value=[embedding])
         provider.get_model_name.return_value = "bge-m3"
-        indexer = VectorIndexer(provider=provider)
+        indexer = VectorIndexer(provider=provider, game_registry={MTG_GAME_ID: "mtg"})
 
         card = _make_card()
 
@@ -259,3 +274,78 @@ class TestIndexBatch:
             # Card name is replaced with "this card" in oracle text
             assert "this card deals 3 damage" in call_args[0]["doc_text"]
             assert "Instant" in call_args[0]["doc_text"]
+
+
+class TestJunkFilters:
+    """Tests para filtros de cartas no jugables."""
+
+    def setup_method(self):
+        self.provider = MagicMock()
+        self.indexer = VectorIndexer(
+            provider=self.provider,
+            game_registry={MTG_GAME_ID: "mtg"},
+        )
+
+    def test_conspiracy_card_returns_none(self):
+        """Cartas de tipo Conspiracy deben ser filtradas."""
+        card = _make_card(
+            canonical_name="Brago's Favor",
+            type_line="Conspiracy",
+            oracle_text="Hidden agenda. Start the game with this conspiracy face down as you draft.",
+            mana_cost=None,
+            attributes={"layout": "normal", "colors": []},
+        )
+        assert self.indexer.build_document(card) is None
+
+    def test_host_layout_returns_none(self):
+        """Cartas con layout=host (Unstable) deben ser filtradas."""
+        card = _make_card(
+            canonical_name="Amateur Auteur",
+            type_line="Creature — Human",
+            oracle_text="When Amateur Auteur dies, destroy target enchantment.",
+            mana_cost="{1}{W}",
+            attributes={"layout": "host", "colors": ["W"]},
+        )
+        assert self.indexer.build_document(card) is None
+
+    def test_dungeon_returns_none(self):
+        """Cartas de tipo Dungeon (AFR) deben ser filtradas."""
+        card = _make_card(
+            canonical_name="Dungeon of the Mad Mage",
+            type_line="Dungeon",
+            oracle_text="Yawning Portal — You take 1 damage.",
+            mana_cost=None,
+            attributes={"layout": "normal", "colors": []},
+        )
+        assert self.indexer.build_document(card) is None
+
+    def test_mtg_document_includes_translations(self):
+        """Documento MTG incluye nombres traducidos cuando están disponibles."""
+        card = _make_card(
+            canonical_name="Lightning Bolt",
+            type_line="Instant",
+            oracle_text="Lightning Bolt deals 3 damage to any target.",
+            mana_cost="{R}",
+            attributes={"colors": ["R"], "keywords": []},
+            printed_name_es="Rayo",
+            printed_name_de="Blitzschlag",
+        )
+        doc = self.indexer.build_document(card)
+        assert doc is not None
+        assert "Names:" in doc
+        assert "Lightning Bolt" in doc
+        assert "Rayo" in doc
+        assert "Blitzschlag" in doc
+
+    def test_mtg_document_no_names_section_when_no_translations(self):
+        """Documento MTG no incluye sección Names cuando no hay traducciones."""
+        card = _make_card(
+            canonical_name="Lightning Bolt",
+            type_line="Instant",
+            oracle_text="Lightning Bolt deals 3 damage to any target.",
+            mana_cost="{R}",
+            attributes={"colors": ["R"], "keywords": []},
+        )
+        doc = self.indexer.build_document(card)
+        assert doc is not None
+        assert "Names:" not in doc
