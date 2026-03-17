@@ -1,5 +1,8 @@
 """HTTP API routes for Vector Indexer Service."""
 
+import logging
+import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 from uuid import UUID
 
@@ -13,9 +16,38 @@ from vector_service.security import (
     PromptInjectionError,
 )
 
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/vector", tags=["Vector"])
 health_router = APIRouter(tags=["Health"])
+
+
+# Cache LRU con TTL para query embeddings
+_QUERY_CACHE_MAX = 1000
+_QUERY_CACHE_TTL = 300  # 5 minutos
+_query_cache: OrderedDict[str, tuple[float, list[float]]] = OrderedDict()
+
+
+def _get_cached_embedding(query: str) -> list[float] | None:
+    """Obtener embedding cacheado si existe y no expiró."""
+    entry = _query_cache.get(query)
+    if entry is None:
+        return None
+    ts, embedding = entry
+    if time.monotonic() - ts > _QUERY_CACHE_TTL:
+        _query_cache.pop(query, None)
+        return None
+    # Mover al final (más reciente)
+    _query_cache.move_to_end(query)
+    return embedding
+
+
+def _cache_embedding(query: str, embedding: list[float]) -> None:
+    """Guardar embedding en cache, evictando el más viejo si hay overflow."""
+    _query_cache[query] = (time.monotonic(), embedding)
+    _query_cache.move_to_end(query)
+    while len(_query_cache) > _QUERY_CACHE_MAX:
+        _query_cache.popitem(last=False)
 
 
 class EmbedRequest(BaseModel):
@@ -149,7 +181,11 @@ async def semantic_search(request: SemanticSearchRequest, session: DbSessionDep)
             detail="Embedding provider not initialized",
         )
 
-    query_embedding = await provider.embed_single(sanitized_query)
+    # Cache de query embeddings para evitar re-computar el mismo texto
+    query_embedding = _get_cached_embedding(sanitized_query)
+    if query_embedding is None:
+        query_embedding = await provider.embed_single(sanitized_query)
+        _cache_embedding(sanitized_query, query_embedding)
 
     # Build filters dict for repository
     filters = {}
@@ -224,7 +260,10 @@ async def semantic_search_in_collection(
             detail="Embedding provider not initialized",
         )
 
-    query_embedding = await provider.embed_single(sanitized_query)
+    query_embedding = _get_cached_embedding(sanitized_query)
+    if query_embedding is None:
+        query_embedding = await provider.embed_single(sanitized_query)
+        _cache_embedding(sanitized_query, query_embedding)
 
     catalog_uuids = [_UUID(cid) for cid in request.catalog_item_ids]
 

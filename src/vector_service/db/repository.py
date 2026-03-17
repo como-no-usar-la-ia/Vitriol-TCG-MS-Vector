@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 from sqlalchemy import func, select, text, delete
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vector_service.db.models import CatalogEmbedding, CatalogItem, Game
@@ -184,48 +185,48 @@ class EmbeddingRepository:
         self,
         items: list[dict],
     ) -> dict:
-        """Upsert embeddings for catalog items.
+        """Upsert embeddings en batch usando INSERT ON CONFLICT.
 
         Each item dict: {catalog_item_id, embedding, embedding_model, doc_text, filters}
         """
-        created = 0
-        updated = 0
+        if not items:
+            return {"created": 0, "updated": 0}
 
-        for item_data in items:
-            catalog_item_id = item_data["catalog_item_id"]
+        now = datetime.now(UTC)
+        rows = [
+            {
+                "id": uuid4(),
+                "catalog_item_id": item_data["catalog_item_id"],
+                "embedding": item_data["embedding"],
+                "embedding_model": item_data["embedding_model"],
+                "embedding_version": 1,
+                "doc_text": item_data.get("doc_text"),
+                "filters": item_data.get("filters", {}),
+                "created_at": now,
+                "updated_at": now,
+            }
+            for item_data in items
+        ]
 
-            # Check if embedding exists
-            result = await self.session.execute(
-                select(CatalogEmbedding).where(
-                    CatalogEmbedding.catalog_item_id == catalog_item_id
-                )
-            )
-            existing = result.scalar_one_or_none()
+        stmt = pg_insert(CatalogEmbedding).values(rows)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["catalog_item_id"],
+            set_={
+                "embedding": stmt.excluded.embedding,
+                "embedding_model": stmt.excluded.embedding_model,
+                "doc_text": stmt.excluded.doc_text,
+                "filters": stmt.excluded.filters,
+                "updated_at": stmt.excluded.updated_at,
+            },
+        )
 
-            if existing:
-                existing.embedding = item_data["embedding"]
-                existing.embedding_model = item_data["embedding_model"]
-                existing.doc_text = item_data.get("doc_text")
-                existing.filters = item_data.get("filters", {})
-                existing.updated_at = datetime.now(UTC)
-                updated += 1
-            else:
-                emb = CatalogEmbedding(
-                    id=uuid4(),
-                    catalog_item_id=catalog_item_id,
-                    embedding=item_data["embedding"],
-                    embedding_model=item_data["embedding_model"],
-                    embedding_version=1,
-                    doc_text=item_data.get("doc_text"),
-                    filters=item_data.get("filters", {}),
-                    created_at=datetime.now(UTC),
-                    updated_at=datetime.now(UTC),
-                )
-                self.session.add(emb)
-                created += 1
-
+        result = await self.session.execute(stmt)
         await self.session.commit()
-        return {"created": created, "updated": updated}
+
+        # PostgreSQL no distingue inserts de updates en ON CONFLICT,
+        # reportamos total como created para compatibilidad
+        total = result.rowcount
+        return {"created": total, "updated": 0}
 
     async def semantic_search(
         self,
@@ -351,7 +352,7 @@ class EmbeddingRepository:
         items = []
         for row in result.all():
             item, distance = row
-            items.append({
+            result_dict = {
                 "id": str(item.id),
                 "canonical_name": item.canonical_name,
                 "set_code": item.set_code,
@@ -360,8 +361,20 @@ class EmbeddingRepository:
                 "type_line": item.type_line,
                 "mana_cost": item.mana_cost,
                 "image_uri": item.image_uri,
+                "oracle_text": item.oracle_text,
+                "cmc": item.cmc,
                 "similarity": round(1.0 - distance, 4),
-            })
+            }
+            # Extraer colores y stats del modelo
+            colors = item.get_colors() if hasattr(item, "get_colors") else []
+            if colors:
+                result_dict["colors"] = colors
+            power = item.attributes.get("power") if item.attributes else None
+            toughness = item.attributes.get("toughness") if item.attributes else None
+            if power is not None and toughness is not None:
+                result_dict["power"] = power
+                result_dict["toughness"] = toughness
+            items.append(result_dict)
 
         return items
 
@@ -423,7 +436,7 @@ class EmbeddingRepository:
         items = []
         for row in result.all():
             item, distance = row
-            items.append({
+            result_dict = {
                 "id": str(item.id),
                 "canonical_name": item.canonical_name,
                 "set_code": item.set_code,
@@ -432,7 +445,18 @@ class EmbeddingRepository:
                 "type_line": item.type_line,
                 "mana_cost": item.mana_cost,
                 "image_uri": item.image_uri,
+                "oracle_text": item.oracle_text,
+                "cmc": item.cmc,
                 "similarity": round(1.0 - distance, 4),
-            })
+            }
+            colors = item.get_colors() if hasattr(item, "get_colors") else []
+            if colors:
+                result_dict["colors"] = colors
+            power = item.attributes.get("power") if item.attributes else None
+            toughness = item.attributes.get("toughness") if item.attributes else None
+            if power is not None and toughness is not None:
+                result_dict["power"] = power
+                result_dict["toughness"] = toughness
+            items.append(result_dict)
 
         return items
