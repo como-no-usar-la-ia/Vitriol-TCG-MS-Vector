@@ -68,6 +68,15 @@ class TestBuildDocument:
         assert "Rarity:" not in doc
         assert "Keywords:" not in doc
 
+    def test_document_has_no_e5_prefix(self):
+        """build_document no agrega prefijo E5; el provider lo hace."""
+        card = _make_card()
+        doc = self.indexer.build_document(card)
+        assert not doc.startswith("passage: "), (
+            "build_document no debe agregar 'passage: '; "
+            "el provider agrega el prefijo correcto en embed()"
+        )
+
     def test_creature_with_power_toughness(self):
         card = _make_card(
             canonical_name="Tarmogoyf",

@@ -133,8 +133,9 @@ class VectorIndexer:
 
         Returns None for non-indexable cards or documents too __REDACTADO_INTERNAL_API_SECRET__ to be useful.
 
-        All returned strings are prefixed with "passage: " as required by
-        multilingual-e5-large. Search queries must use the "query: " prefix.
+        Returns plain text WITHOUT E5 prefixes. The embedding provider is
+        responsible for adding the correct prefix ("passage: " for documents,
+        "query: " for searches) since it knows the model's requirements.
         """
         if not self._has_semantic_content(card):
             return None
@@ -154,9 +155,7 @@ class VectorIndexer:
         if not doc or len(doc) < self.MIN_DOC_LENGTH:
             return None
 
-        # Required prefix for multilingual-e5-large (FIX #1).
-        # Passage prefix tells the model this is a document, not a query.
-        return f"passage: {doc}"
+        return doc
 
     # -------------------------------------------------------------------------
     # MTG builder
