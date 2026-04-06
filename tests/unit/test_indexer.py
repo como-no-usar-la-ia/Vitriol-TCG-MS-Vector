@@ -252,7 +252,7 @@ class TestIndexBatch:
 
     @pytest.mark.asyncio
     async def test_index_batch_calls_provider(self):
-        provider = AsyncMock()
+        provider = MagicMock()
         provider.embed = AsyncMock(return_value=[[0.1] * 1024])
         provider.get_model_name.return_value = "test-model"
         indexer = VectorIndexer(provider=provider, game_registry={MTG_GAME_ID: "mtg"})

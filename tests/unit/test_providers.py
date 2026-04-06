@@ -12,14 +12,16 @@ class TestGLMProvider:
         """Model name incluye prefijo glm/."""
         from vector_service.embeddings.glm import GLMProvider
 
-        provider = GLMProvider(api_key="test-key")
+        with patch("vector_service.embeddings.glm.httpx.AsyncClient"):
+            provider = GLMProvider(api_key="test-key")
         assert provider.get_model_name() == "glm/embedding-3"
 
     def test_get_dimensions(self):
         """Dimensions devuelve el valor configurado."""
         from vector_service.embeddings.glm import GLMProvider
 
-        provider = GLMProvider(api_key="test-key", dimensions=512)
+        with patch("vector_service.embeddings.glm.httpx.AsyncClient"):
+            provider = GLMProvider(api_key="test-key", dimensions=512)
         assert provider.get_dimensions() == 512
 
     @pytest.mark.asyncio
@@ -36,7 +38,8 @@ class TestGLMProvider:
             )
 
         transport = httpx.MockTransport(handler)
-        provider = GLMProvider(api_key="test-key", dimensions=3)
+        with patch("vector_service.embeddings.glm.httpx.AsyncClient"):
+            provider = GLMProvider(api_key="test-key", dimensions=3)
         provider._client = httpx.AsyncClient(transport=transport)
 
         result = await provider.embed_single("test query")
@@ -67,7 +70,8 @@ class TestGLMProvider:
             return httpx.Response(401, json={"error": "unauthorized"})
 
         transport = httpx.MockTransport(handler)
-        provider = GLMProvider(api_key="bad-key")
+        with patch("vector_service.embeddings.glm.httpx.AsyncClient"):
+            provider = GLMProvider(api_key="bad-key")
         provider._client = httpx.AsyncClient(transport=transport)
 
         with pytest.raises(httpx.HTTPStatusError):
@@ -79,7 +83,8 @@ class TestGLMProvider:
         """close() cierra el httpx client."""
         from vector_service.embeddings.glm import GLMProvider
 
-        provider = GLMProvider(api_key="test-key")
+        with patch("vector_service.embeddings.glm.httpx.AsyncClient"):
+            provider = GLMProvider(api_key="test-key")
         provider._client = AsyncMock()
         await provider.close()
         provider._client.aclose.assert_called_once()
