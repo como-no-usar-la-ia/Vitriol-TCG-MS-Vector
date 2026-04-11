@@ -82,6 +82,7 @@ class SemanticSearchRequest(BaseModel):
     set_code: str | None = Field(None, description="Filter by set code")
     rarity: str | None = Field(None, description="Filter by rarity")
     legal_in: list[str] | None = Field(None, description="Filter by format legality (e.g., ['standard', 'modern'])")
+    subtype: str | None = Field(None, description="Filtro de subtipo/tribu para Lairen (DRAGON, PIRATA, MAGO, etc.)")
 
 
 class SemanticSearchResponse(BaseModel):
@@ -204,6 +205,8 @@ async def semantic_search(request: SemanticSearchRequest, session: DbSessionDep)
         filters["rarity"] = request.rarity
     if request.legal_in:
         filters["legal_in"] = request.legal_in
+    if request.subtype:
+        filters["subtype"] = request.subtype
 
     repo = EmbeddingRepository(session)
     items = await repo.semantic_search(

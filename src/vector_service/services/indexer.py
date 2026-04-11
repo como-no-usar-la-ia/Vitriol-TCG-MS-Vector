@@ -399,37 +399,129 @@ class VectorIndexer:
         return "\n".join(parts)
 
     # -------------------------------------------------------------------------
-    # Lairen builder (placeholder — adapt to your game's schema)
+    # Lairen builder
     # -------------------------------------------------------------------------
 
-    # Fields to skip from attributes when building Lairen documents.
-    # Add any non-semantic Lairen-specific keys here.
+    # Campos manejados explícitamente — se excluyen del fallback genérico
+    # para evitar duplicación.
+    _LAIREN_EXPLICIT_ATTRS = frozenset({
+        "subtypes", "power", "defense", "keywords", "effect_type",
+        "power_bonus", "defense_bonus", "damage", "tokens", "transform_into",
+    })
+
+    # Campos no semánticos que se omiten también en el fallback.
+    # "element" fue un campo inventado en las cartas demo — no existe en el juego real.
     _LAIREN_SKIP_ATTRS = frozenset({
-        "layout", "image_uris", "legalities", "prices", "purchase_uris",
+        "layout", "image_uris", "legalities", "prices", "purchase_uris", "element",
     })
 
     def _build_lairen_document(self, card: CatalogItem) -> str:
         """Build document for Lairen TCG cards.
 
-        Placeholder builder: uses type_line + all scalar attributes + oracle text.
-        Replace the attributes loop with explicit Lairen fields once the
-        schema is stable enough to enumerate them here.
+        Field priority:
+        1. Type line        — ancla de identidad ("Criatura - DRAGON")
+        2. Subtypes/Tribus  — tribus de la carta (DRAGON, PIRATA, MAGO, etc.)
+        3. Power/Defense    — stats de criatura (maneja power=0 correctamente)
+        4. Keywords         — habilidades (prisa, defensor, equip)
+        5. Effect type      — categoría semántica del efecto
+        6. Cost / CMC       — mana_cost + cmc del CatalogItem
+        7. Bonus stats      — power_bonus/defense_bonus para buffs
+        8. Damage           — puntos de daño de hechizos
+        9. Tokens           — generación de tokens (dict anidado)
+        10. Transform into  — transformación (dict anidado)
+        11. Fallback attrs  — atributos escalares desconocidos (datos del scraper)
+        12. Oracle text     — texto de efecto, limpiado y acotado
         """
         parts = []
 
+        # 1. Type line
         if card.type_line:
             parts.append(f"Type: {card.type_line}")
 
+        # 2. Subtypes/Tribus (las tribus de la carta — DRAGON, PIRATA, MAGO, etc.)
+        subtypes = card.attributes.get("subtypes", [])
+        if subtypes:
+            parts.append(f"Tribus: {', '.join(str(s) for s in subtypes)}")
+
+        # 3. Power/Defense (stats de criatura — None ≠ 0, ambos se muestran)
+        power = card.attributes.get("power")
+        defense = card.attributes.get("defense")
+        if power is not None and defense is not None:
+            parts.append(f"P/D: {power}/{defense}")
+        elif power is not None:
+            parts.append(f"Power: {power}")
+        elif defense is not None:
+            parts.append(f"Defense: {defense}")
+
+        # 4. Keywords
+        keywords = card.attributes.get("keywords", [])
+        if keywords:
+            parts.append(f"Keywords: {', '.join(str(k).title() for k in keywords)}")
+
+        # 5. Effect type (formateado para legibilidad semántica)
+        effect_type = card.attributes.get("effect_type")
+        if effect_type:
+            parts.append(f"Effect: {effect_type.replace('_', ' ').title()}")
+
+        # 6. Cost / CMC (campos de nivel superior de CatalogItem)
+        if card.mana_cost:
+            parts.append(f"Cost: {card.mana_cost}")
+        if card.cmc is not None:
+            cmc_val = int(card.cmc) if card.cmc == int(card.cmc) else card.cmc
+            parts.append(f"CMC: {cmc_val}")
+
+        # 7. Bonus stats (buffs de equipamientos y hechizos)
+        power_bonus = card.attributes.get("power_bonus")
+        defense_bonus = card.attributes.get("defense_bonus")
+        if power_bonus is not None or defense_bonus is not None:
+            pb = power_bonus if power_bonus is not None else 0
+            db = defense_bonus if defense_bonus is not None else 0
+            parts.append(f"Bonus: +{pb}/+{db}")
+
+        # 8. Damage (para hechizos de daño directo)
+        damage = card.attributes.get("damage")
+        if damage is not None:
+            parts.append(f"Damage: {damage}")
+
+        # 9. Tokens (dict anidado — no capturado por el loop genérico)
+        tokens = card.attributes.get("tokens")
+        if tokens and isinstance(tokens, dict):
+            count = tokens.get("count", "")
+            t_power = tokens.get("power", "")
+            t_defense = tokens.get("defense", "")
+            if count and t_power != "" and t_defense != "":
+                parts.append(f"Tokens: {count}x {t_power}/{t_defense}")
+
+        # 10. Transform into (dict anidado — describe la forma transformada)
+        transform_into = card.attributes.get("transform_into")
+        if transform_into and isinstance(transform_into, dict):
+            name = transform_into.get("name", "")
+            if name:
+                t_str = f"Transforms into: {name}"
+                tp = transform_into.get("power")
+                td = transform_into.get("defense")
+                if tp is not None and td is not None:
+                    t_str += f" ({tp}/{td})"
+                parts.append(t_str)
+
+        # 11. Fallback para atributos escalares desconocidos.
+        # Cubre campos del scraper (metalairen.com.ar) que no están en el schema
+        # base. Se excluyen los ya manejados explícitamente y los no semánticos.
+        handled = self._LAIREN_EXPLICIT_ATTRS | self._LAIREN_SKIP_ATTRS
         for key, value in card.attributes.items():
-            if key in self._LAIREN_SKIP_ATTRS:
+            if key in handled:
                 continue
-            if isinstance(value, (str, int, float, bool)) and value not in ("", False):
+            # bool es subclase de int — excluir flags booleanos del fallback
+            if isinstance(value, bool):
+                continue
+            if isinstance(value, (str, int, float)) and value != "":
                 label = key.replace("_", " ").title()
                 parts.append(f"{label}: {value}")
             elif isinstance(value, list) and value:
                 label = key.replace("_", " ").title()
                 parts.append(f"{label}: {', '.join(str(v) for v in value)}")
 
+        # 12. Oracle text
         if card.oracle_text:
             cleaned = self._clean_oracle_text(card.oracle_text, card.canonical_name)
             if cleaned:
@@ -481,29 +573,75 @@ class VectorIndexer:
         if colors:
             filters["colors"] = colors
 
+        game_code = self.game_registry.get(card.game_id, "generic")
         type_line = card.type_line or ""
-        if "Creature" in type_line:
-            filters["is_creature"] = True
-        if "Instant" in type_line or "Sorcery" in type_line:
-            filters["is_spell"] = True
-        if "Land" in type_line:
-            filters["is_land"] = True
-        if "Enchantment" in type_line:
-            filters["is_enchantment"] = True
-        if "Artifact" in type_line:
-            filters["is_artifact"] = True
-        if "Planeswalker" in type_line:
-            filters["is_planeswalker"] = True
-        if "Battle" in type_line:
-            filters["is_battle"] = True
+        filters.update(self._build_type_flags(type_line, game_code))
 
-        legalities = card.attributes.get("legalities", {})
-        if legalities:
-            legal_in = [fmt for fmt, status in legalities.items() if status == "legal"]
-            if legal_in:
-                filters["legal_in"] = legal_in
+        # Filtros adicionales por juego
+        if game_code == "lairen":
+            subtypes = card.attributes.get("subtypes", [])
+            if subtypes:
+                filters["subtypes"] = subtypes
+        else:
+            legalities = card.attributes.get("legalities", {})
+            if legalities:
+                legal_in = [fmt for fmt, status in legalities.items() if status == "legal"]
+                if legal_in:
+                    filters["legal_in"] = legal_in
 
         return filters
+
+    def _build_type_flags(self, type_line: str, game_code: str) -> dict:
+        """Construye flags de tipo de carta según el juego."""
+        if game_code == "lairen":
+            return self._lairen_type_flags(type_line)
+        return self._mtg_type_flags(type_line)
+
+    def _mtg_type_flags(self, type_line: str) -> dict:
+        """Flags de tipo para Magic: The Gathering (type_lines en inglés)."""
+        flags = {}
+        if "Creature" in type_line:
+            flags["is_creature"] = True
+        if "Instant" in type_line or "Sorcery" in type_line:
+            flags["is_spell"] = True
+        if "Land" in type_line:
+            flags["is_land"] = True
+        if "Enchantment" in type_line:
+            flags["is_enchantment"] = True
+        if "Artifact" in type_line:
+            flags["is_artifact"] = True
+        if "Planeswalker" in type_line:
+            flags["is_planeswalker"] = True
+        if "Battle" in type_line:
+            flags["is_battle"] = True
+        return flags
+
+    def _lairen_type_flags(self, type_line: str) -> dict:
+        """Flags de tipo para Lairen TCG (type_lines en español).
+
+        Ejemplos de type_lines Lairen:
+            "Criatura", "Criatura Legendaria", "Criatura Vegetal", "Criatura - Huevo"
+            "Hechizo", "Hechizo de Destierro"
+            "Interrupción"
+            "Artefacto - Equipamiento"
+            "Encantamiento"
+            "Maldición"
+            "Golpe de Batalla"
+        """
+        flags = {}
+        if "Criatura" in type_line:
+            flags["is_creature"] = True
+        if "Hechizo" in type_line or "Golpe de Batalla" in type_line:
+            flags["is_spell"] = True
+        if "Interrupción" in type_line or "Interrupcion" in type_line:
+            flags["is_interrupt"] = True
+        if "Artefacto" in type_line:
+            flags["is_artifact"] = True
+        if "Encantamiento" in type_line:
+            flags["is_enchantment"] = True
+        if "Maldición" in type_line or "Maldicion" in type_line:
+            flags["is_curse"] = True
+        return flags
 
     # -------------------------------------------------------------------------
     # Indexing pipeline (unchanged from original)

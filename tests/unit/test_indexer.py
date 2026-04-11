@@ -689,6 +689,202 @@ class TestLairenBuilder:
         assert "Is Elite:" not in doc
         assert "Faction: Luz" in doc
 
+    # ── Campos explícitos Lairen ───────────────────────────────────────────
+
+    def test_lairen_subtypes_list(self):
+        """subtypes=['DRAGON', 'ETERNO'] → 'Tribus: DRAGON, ETERNO' en el documento."""
+        card = _make_card(
+            game_id=LAIREN_GAME_ID,
+            type_line="Criatura - DRAGON ETERNO",
+            oracle_text="Cuando entra al campo inflige 1 daño a cada criatura enemiga.",
+            attributes={"subtypes": ["DRAGON", "ETERNO"], "power": 2, "defense": 1},
+        )
+        doc = self.indexer.build_document(card)
+        assert "Tribus: DRAGON, ETERNO" in doc
+
+    def test_lairen_subtypes_single(self):
+        """subtypes=['PIRATA'] → 'Tribus: PIRATA'."""
+        card = _make_card(
+            game_id=LAIREN_GAME_ID,
+            type_line="Criatura - PIRATA",
+            oracle_text="Una criatura pirata con habilidades de saqueo y pillaje.",
+            attributes={"subtypes": ["PIRATA"], "power": 1, "defense": 1},
+        )
+        doc = self.indexer.build_document(card)
+        assert "Tribus: PIRATA" in doc
+
+    def test_lairen_element_attr_silently_ignored(self):
+        """Cartas legacy con 'element' en attrs no lo muestran en el documento."""
+        card = _make_card(
+            game_id=LAIREN_GAME_ID,
+            type_line="Criatura",
+            oracle_text="Una criatura con atributo element legacy en sus datos.",
+            attributes={"element": "fire", "power": 2, "defense": 1},
+        )
+        doc = self.indexer.build_document(card)
+        # element ya no es un campo válido — se omite silenciosamente
+        assert "Element:" not in doc
+
+    def test_lairen_power_defense_pair(self):
+        """Con power y defense → formato 'P/D: 5/5'."""
+        card = _make_card(
+            game_id=LAIREN_GAME_ID,
+            type_line="Criatura Legendaria",
+            oracle_text="Cuando esta criatura entra al campo, destruye otra criatura objetivo.",
+            attributes={"power": 5, "defense": 5},
+        )
+        doc = self.indexer.build_document(card)
+        assert "P/D: 5/5" in doc
+
+    def test_lairen_power_zero_not_skipped(self):
+        """power=0 no se omite (fix: 0==False en Python)."""
+        card = _make_card(
+            game_id=LAIREN_GAME_ID,
+            type_line="Criatura Vegetal",
+            oracle_text="Defensa. Al ser destruida puede generar dos tokens de Hiedra.",
+            attributes={"power": 0, "defense": 4},
+        )
+        doc = self.indexer.build_document(card)
+        assert "P/D: 0/4" in doc
+        assert "P/D:" in doc  # se muestra el par, no se omite por power=0
+
+    def test_lairen_only_power_no_defense(self):
+        """Solo power (sin defense) → 'Power: N' en vez de par."""
+        card = _make_card(
+            game_id=LAIREN_GAME_ID,
+            type_line="Criatura",
+            oracle_text="Una criatura básica con solo un stat de ataque definido aquí.",
+            attributes={"power": 3},
+        )
+        doc = self.indexer.build_document(card)
+        assert "Power: 3" in doc
+        assert "P/D:" not in doc
+
+    def test_lairen_keywords_formatted(self):
+        """keywords=['haste','equip'] → 'Keywords: Haste, Equip' (title case)."""
+        card = _make_card(
+            game_id=LAIREN_GAME_ID,
+            type_line="Artefacto - Equipamiento",
+            oracle_text="La criatura equipada gana +2/+0 y tiene la habilidad de atravesar.",
+            attributes={"keywords": ["equip"], "power_bonus": 2, "defense_bonus": 0},
+        )
+        doc = self.indexer.build_document(card)
+        assert "Keywords: Equip" in doc
+
+    def test_lairen_effect_type_formatted(self):
+        """effect_type='token_generation' → 'Effect: Token Generation' (readable)."""
+        card = _make_card(
+            game_id=LAIREN_GAME_ID,
+            type_line="Hechizo",
+            oracle_text="Genera dos tokens de Criatura de Pantano con el poder de uno.",
+            attributes={"effect_type": "token_generation"},
+        )
+        doc = self.indexer.build_document(card)
+        assert "Effect: Token Generation" in doc
+
+    def test_lairen_mana_cost_and_cmc(self):
+        """mana_cost y cmc del CatalogItem se incluyen en el documento."""
+        card = _make_card(
+            game_id=LAIREN_GAME_ID,
+            type_line="Interrupción",
+            oracle_text="Contrarresta el hechizo o habilidad objetivo del adversario.",
+            mana_cost="2",
+            cmc=2.0,
+            attributes={},
+        )
+        doc = self.indexer.build_document(card)
+        assert "Cost: 2" in doc
+        assert "CMC: 2" in doc
+
+    def test_lairen_power_bonus(self):
+        """power_bonus/defense_bonus → 'Bonus: +2/+0'."""
+        card = _make_card(
+            game_id=LAIREN_GAME_ID,
+            type_line="Artefacto - Equipamiento",
+            oracle_text="La criatura equipada gana un bono de poder en combate total.",
+            attributes={"power_bonus": 2, "defense_bonus": 0},
+        )
+        doc = self.indexer.build_document(card)
+        assert "Bonus: +2/+0" in doc
+
+    def test_lairen_damage(self):
+        """damage=2 → 'Damage: 2' en el documento."""
+        card = _make_card(
+            game_id=LAIREN_GAME_ID,
+            type_line="Hechizo",
+            oracle_text="Inflige 2 puntos de daño a cualquier objetivo del adversario.",
+            attributes={"damage": 2, "effect_type": "damage"},
+        )
+        doc = self.indexer.build_document(card)
+        assert "Damage: 2" in doc
+
+    def test_lairen_tokens_nested_dict(self):
+        """tokens dict anidado → 'Tokens: 2x 1/1'."""
+        card = _make_card(
+            game_id=LAIREN_GAME_ID,
+            type_line="Hechizo",
+            oracle_text="Genera dos tokens de Criatura de Pantano 1/1 en el campo.",
+            attributes={
+                "tokens": {"count": 2, "power": 1, "defense": 1},
+                "effect_type": "token_generation",
+            },
+        )
+        doc = self.indexer.build_document(card)
+        assert "Tokens: 2x 1/1" in doc
+
+    def test_lairen_transform_into_with_stats(self):
+        """transform_into dict anidado → 'Transforms into: Nombre (P/D)'."""
+        card = _make_card(
+            game_id=LAIREN_GAME_ID,
+            type_line="Criatura - Huevo",
+            oracle_text="Al comienzo de tu tercer turno se transforma en un dragón.",
+            attributes={
+                "power": 0,
+                "defense": 3,
+                "transform_into": {"name": "Dragón de Fuego", "power": 4, "defense": 4},
+                "effect_type": "transform",
+            },
+        )
+        doc = self.indexer.build_document(card)
+        assert "Transforms into: Dragón de Fuego (4/4)" in doc
+
+    def test_lairen_transform_into_name_only(self):
+        """transform_into sin stats → solo el nombre."""
+        card = _make_card(
+            game_id=LAIREN_GAME_ID,
+            type_line="Criatura",
+            oracle_text="Esta criatura puede transformarse en algo más poderoso.",
+            attributes={
+                "power": 1,
+                "defense": 1,
+                "transform_into": {"name": "Forma Ascendida"},
+            },
+        )
+        doc = self.indexer.build_document(card)
+        assert "Transforms into: Forma Ascendida" in doc
+        # Sin stats no debe aparecer el par (P/D)
+        assert "Forma Ascendida (" not in doc
+
+    def test_lairen_explicit_fields_before_fallback(self):
+        """Campos explícitos (subtypes, P/D) aparecen antes que los attrs del fallback."""
+        card = _make_card(
+            game_id=LAIREN_GAME_ID,
+            type_line="Criatura - DRAGON",
+            oracle_text="Cuando entra al campo, puede atacar inmediatamente al rival.",
+            attributes={
+                "subtypes": ["DRAGON"],
+                "power": 3,
+                "defense": 2,
+                "faction": "Llamas Eternas",  # fallback attr
+            },
+        )
+        doc = self.indexer.build_document(card)
+        assert doc is not None
+        tribes_pos = doc.find("Tribus:")
+        pd_pos = doc.find("P/D:")
+        faction_pos = doc.find("Faction:")
+        assert tribes_pos < pd_pos < faction_pos
+
 
 class TestGenericBuilder:
     """Tests para _build_generic_document (fallback)."""
@@ -860,6 +1056,149 @@ class TestBuildFiltersComplete:
         card = _make_card(attributes={"colors": ["R"]})
         filters = self.indexer.build_filters(card)
         assert "legal_in" not in filters
+
+
+# ---------------------------------------------------------------------------
+# P1.2b — build_filters Lairen
+# ---------------------------------------------------------------------------
+
+class TestBuildFiltersLairen:
+    """Tests para build_filters() con cartas de Lairen TCG."""
+
+    def setup_method(self):
+        self.provider = MagicMock()
+        self.indexer = VectorIndexer(
+            provider=self.provider,
+            game_registry={LAIREN_GAME_ID: "lairen"},
+        )
+
+    def _make_lairen_card(self, **overrides):
+        """Carta Lairen con game_id correcto."""
+        defaults = {
+            "game_id": LAIREN_GAME_ID,
+            "attributes": {},
+        }
+        defaults.update(overrides)
+        return _make_card(**defaults)
+
+    # ── Flags de tipo ──────────────────────────────────────────────────────
+
+    @pytest.mark.parametrize("type_line", [
+        "Criatura",
+        "Criatura Legendaria",
+        "Criatura Vegetal",
+        "Criatura - Huevo",
+    ])
+    def test_criatura_flag(self, type_line: str):
+        card = self._make_lairen_card(type_line=type_line)
+        filters = self.indexer.build_filters(card)
+        assert filters["is_creature"] is True
+
+    @pytest.mark.parametrize("type_line", [
+        "Hechizo",
+        "Hechizo de Destierro",
+        "Golpe de Batalla",
+    ])
+    def test_hechizo_flag(self, type_line: str):
+        card = self._make_lairen_card(type_line=type_line)
+        filters = self.indexer.build_filters(card)
+        assert filters["is_spell"] is True
+
+    def test_interrupcion_flag(self):
+        card = self._make_lairen_card(type_line="Interrupción")
+        filters = self.indexer.build_filters(card)
+        assert filters["is_interrupt"] is True
+
+    def test_interrupcion_sin_tilde(self):
+        card = self._make_lairen_card(type_line="Interrupcion")
+        filters = self.indexer.build_filters(card)
+        assert filters["is_interrupt"] is True
+
+    @pytest.mark.parametrize("type_line", [
+        "Artefacto",
+        "Artefacto - Equipamiento",
+    ])
+    def test_artefacto_flag(self, type_line: str):
+        card = self._make_lairen_card(type_line=type_line)
+        filters = self.indexer.build_filters(card)
+        assert filters["is_artifact"] is True
+
+    def test_encantamiento_flag(self):
+        card = self._make_lairen_card(type_line="Encantamiento")
+        filters = self.indexer.build_filters(card)
+        assert filters["is_enchantment"] is True
+
+    @pytest.mark.parametrize("type_line", [
+        "Maldición",
+        "Maldicion",
+    ])
+    def test_maldicion_flag(self, type_line: str):
+        card = self._make_lairen_card(type_line=type_line)
+        filters = self.indexer.build_filters(card)
+        assert filters["is_curse"] is True
+
+    # ── Filtro de subtipo/tribu ────────────────────────────────────────────
+
+    @pytest.mark.parametrize("subtypes,expected", [
+        (["DRAGON"], ["DRAGON"]),
+        (["PIRATA"], ["PIRATA"]),
+        (["DRAGON", "ETERNO"], ["DRAGON", "ETERNO"]),
+        (["MAGO", "RAPIDA"], ["MAGO", "RAPIDA"]),
+    ])
+    def test_subtypes_filter(self, subtypes: list, expected: list):
+        card = self._make_lairen_card(
+            type_line="Criatura",
+            attributes={"subtypes": subtypes},
+        )
+        filters = self.indexer.build_filters(card)
+        assert filters["subtypes"] == expected
+
+    def test_no_subtypes_when_absent(self):
+        card = self._make_lairen_card(type_line="Hechizo", attributes={})
+        filters = self.indexer.build_filters(card)
+        assert "subtypes" not in filters
+
+    def test_element_attr_not_stored_in_filters(self):
+        """Cartas legacy con 'element' no generan filtro en JSONB."""
+        card = self._make_lairen_card(
+            type_line="Criatura",
+            attributes={"element": "fire"},
+        )
+        filters = self.indexer.build_filters(card)
+        assert "element" not in filters
+
+    # ── MTG flags no aparecen en Lairen ───────────────────────────────────
+
+    def test_no_mtg_flags_in_lairen(self):
+        """Flags MTG (is_land, is_planeswalker) no se generan para Lairen."""
+        card = self._make_lairen_card(type_line="Criatura Legendaria")
+        filters = self.indexer.build_filters(card)
+        assert "is_land" not in filters
+        assert "is_planeswalker" not in filters
+        assert "is_battle" not in filters
+
+    def test_no_legal_in_for_lairen(self):
+        """legal_in no se genera para Lairen (usa formats propios)."""
+        card = self._make_lairen_card(
+            type_line="Hechizo",
+            attributes={"legalities": {"dominacion": "legal"}},
+        )
+        filters = self.indexer.build_filters(card)
+        assert "legal_in" not in filters
+
+    # ── Campos compartidos siguen presentes ───────────────────────────────
+
+    def test_shared_fields_present(self):
+        """game_id, set_code y rarity siempre se incluyen."""
+        card = self._make_lairen_card(
+            type_line="Criatura",
+            set_code="BASE",
+            rarity="common",
+        )
+        filters = self.indexer.build_filters(card)
+        assert filters["game_id"] == str(LAIREN_GAME_ID)
+        assert filters["set_code"] == "BASE"
+        assert filters["rarity"] == "common"
 
 
 # ---------------------------------------------------------------------------

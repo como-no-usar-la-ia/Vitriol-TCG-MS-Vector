@@ -1,5 +1,9 @@
 FROM python:3.11-slim
 
+# Defaults: docker-compose (context: project root). CI: --build-arg SVC=. --build-arg PKGS=vendor
+ARG SVC=microservices/vector
+ARG PKGS=packages
+
 WORKDIR /app
 
 # Install runtime dependencies
@@ -8,15 +12,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy shared packages source
-COPY packages/mtcg-common/src/mtcg_common /app/mtcg_common/
-COPY packages/events/src/mtcg_events /app/mtcg_events/
-COPY packages/mtcg-nats-common/src/mtcg_nats_common /app/mtcg_nats_common/
+COPY ${PKGS}/mtcg-common/src/mtcg_common /app/mtcg_common/
+COPY ${PKGS}/events/src/mtcg_events /app/mtcg_events/
+COPY ${PKGS}/mtcg-nats-common/src/mtcg_nats_common /app/mtcg_nats_common/
 
 # Copy service source
-COPY microservices/vector/src/vector_service /app/vector_service/
+COPY ${SVC}/src/vector_service /app/vector_service/
 
 # Copy pyproject.toml for reference
-COPY microservices/vector/pyproject.toml /tmp/pyproject.toml
+COPY ${SVC}/pyproject.toml /tmp/pyproject.toml
 
 # Install PyTorch CPU-only first (smaller image)
 RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu

@@ -292,14 +292,26 @@ class EmbeddingRepository:
                 # "any" mode: just having one of the colors is fine (no additional filter)
 
             # Card type filter (using is_creature, is_spell, is_land flags)
+            # Soporta tipos MTG (EN) y Lairen (ES).
             card_type = filters.get("card_type")
             if card_type:
                 type_mapping = {
+                    # MTG — tipos en inglés
                     "creature": "is_creature",
                     "instant": "is_spell",
                     "sorcery": "is_spell",
                     "land": "is_land",
                     "spell": "is_spell",
+                    "enchantment": "is_enchantment",
+                    "artifact": "is_artifact",
+                    "planeswalker": "is_planeswalker",
+                    # Lairen — tipos en español (sin tilde, __REDACTADO_PASSWORDS__)
+                    "criatura": "is_creature",
+                    "hechizo": "is_spell",
+                    "interrupcion": "is_interrupt",
+                    "artefacto": "is_artifact",
+                    "encantamiento": "is_enchantment",
+                    "maldicion": "is_curse",
                 }
                 type_flag = type_mapping.get(card_type.lower())
                 if type_flag:
@@ -337,6 +349,12 @@ class EmbeddingRepository:
                     stmt = stmt.where(
                         CatalogEmbedding.filters["legal_in"].contains([fmt])
                     )
+
+            # Subtype/tribu filter (Lairen TCG — DRAGON, PIRATA, MAGO, etc.)
+            if filters.get("subtype"):
+                stmt = stmt.where(
+                    CatalogEmbedding.filters["subtypes"].contains([filters["subtype"].upper()])
+                )
 
         # Filter by minimum similarity (distance = 1 - similarity)
         if min_similarity > 0:
