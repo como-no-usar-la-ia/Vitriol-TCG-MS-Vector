@@ -1177,14 +1177,44 @@ class TestBuildFiltersLairen:
         assert "is_planeswalker" not in filters
         assert "is_battle" not in filters
 
-    def test_no_legal_in_for_lairen(self):
-        """legal_in no se genera para Lairen (usa formats propios)."""
+    # ── Filtro legal_in derivado de prohibited ────────────────────────────
+
+    _ALL_FORMATS = [
+        "dominacion", "antiguo", "alianza",
+        "guardian", "escudero", "sellado", "draft", "alquimia",
+    ]
+    _BAN_FORMATS = {"dominacion", "antiguo", "alianza"}
+
+    def test_legal_in_not_prohibited(self):
+        """Carta no prohibida es legal en los 8 formatos Lairen."""
         card = self._make_lairen_card(
             type_line="Hechizo",
-            attributes={"legalities": {"dominacion": "legal"}},
+            attributes={"prohibited": False},
         )
         filters = self.indexer.build_filters(card)
-        assert "legal_in" not in filters
+        assert set(filters["legal_in"]) == set(self._ALL_FORMATS)
+
+    def test_legal_in_prohibited(self):
+        """Carta prohibida excluye dominacion/antiguo/alianza."""
+        card = self._make_lairen_card(
+            type_line="Criatura",
+            attributes={"prohibited": True},
+        )
+        filters = self.indexer.build_filters(card)
+        legal_set = set(filters["legal_in"])
+        assert legal_set == set(self._ALL_FORMATS) - self._BAN_FORMATS
+        assert "dominacion" not in legal_set
+        assert "antiguo" not in legal_set
+        assert "alianza" not in legal_set
+
+    def test_legal_in_absent_prohibited_defaults_to_all(self):
+        """Sin clave prohibited, la carta es legal en todos los formatos."""
+        card = self._make_lairen_card(
+            type_line="Hechizo",
+            attributes={},
+        )
+        filters = self.indexer.build_filters(card)
+        assert set(filters["legal_in"]) == set(self._ALL_FORMATS)
 
     # ── Campos compartidos siguen presentes ───────────────────────────────
 

@@ -582,6 +582,15 @@ class VectorIndexer:
             subtypes = card.attributes.get("subtypes", [])
             if subtypes:
                 filters["subtypes"] = subtypes
+            # Derivar legal_in desde prohibited: las cartas prohibidas no son
+            # legales en los formatos con ban list (dominacion/antiguo/alianza).
+            _all = [
+                "dominacion", "antiguo", "alianza",
+                "guardian", "escudero", "sellado", "draft", "alquimia",
+            ]
+            _ban_formats = {"dominacion", "antiguo", "alianza"}
+            is_prohibited = bool(card.attributes.get("prohibited", False))
+            filters["legal_in"] = [f for f in _all if not (is_prohibited and f in _ban_formats)]
         else:
             legalities = card.attributes.get("legalities", {})
             if legalities:
