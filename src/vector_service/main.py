@@ -1,7 +1,6 @@
 """Vector Indexer Service entry point."""
 
 import asyncio
-import logging
 import signal
 import sys
 from contextlib import asynccontextmanager
@@ -11,21 +10,24 @@ import click
 import uvicorn
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
-from sqlalchemy import select
-
 from mtcg_common.logging import configure_logging, get_logger
 from mtcg_common.metrics import (
     PrometheusASGIMiddleware,
     init_metrics,
     metrics_endpoint,
 )
+from sqlalchemy import select
+
+from vector_service.api import dependencies as api_deps
 from vector_service.api.routes import health_router, router
 from vector_service.config import get_settings
 from vector_service.database import (
     async_session_maker,
-    close_db as close_db_engine,
     get_db_session,
     init_db,
+)
+from vector_service.database import (
+    close_db as close_db_engine,
 )
 
 settings = get_settings()
@@ -117,7 +119,6 @@ app.add_middleware(PrometheusASGIMiddleware, app_name="vector-service")
 app.include_router(router)
 app.include_router(health_router)
 
-from vector_service.api import dependencies as api_deps
 app.dependency_overrides[api_deps.get_db_session] = get_db
 
 
@@ -320,7 +321,7 @@ def consumer(max_reconnect: int | None) -> None:
     """Start NATS consumer for catalog resolved events."""
 
     async def run_consumer() -> None:
-        from vector_service.nats.client import get_nats_service, close_nats_service
+        from vector_service.nats.client import close_nats_service, get_nats_service
         from vector_service.nats.consumer import CatalogResolvedConsumer
 
         await init_db()

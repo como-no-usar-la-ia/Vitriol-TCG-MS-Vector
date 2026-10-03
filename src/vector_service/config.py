@@ -4,10 +4,9 @@ import os
 from functools import lru_cache
 from typing import Literal
 
+from mtcg_common.config import BaseServiceSettings
 from pydantic import Field
 from pydantic_settings import SettingsConfigDict
-
-from mtcg_common.config import BaseServiceSettings
 
 
 class Settings(BaseServiceSettings):

@@ -3,17 +3,17 @@
 import logging
 import time
 from collections import OrderedDict
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, Field
 
 from vector_service.api.dependencies import DbSessionDep
 from vector_service.security import (
-    sanitize_search_query,
-    format_search_results,
     PromptInjectionError,
+    format_search_results,
+    sanitize_search_query,
 )
 
 logger = logging.getLogger(__name__)
@@ -294,5 +294,5 @@ async def health_check() -> HealthResponse:
         status="healthy",
         service="vector-service",
         version="0.1.0",
-        timestamp=datetime.now(timezone.utc).isoformat(),
+        timestamp=datetime.now(UTC).isoformat(),
     )

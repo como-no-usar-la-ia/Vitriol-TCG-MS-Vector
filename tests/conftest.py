@@ -1,6 +1,7 @@
 """Test configuration for Vector Indexer Service."""
 
 import os
+
 import pytest
 
 

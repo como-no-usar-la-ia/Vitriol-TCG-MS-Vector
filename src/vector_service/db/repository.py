@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, select, text, delete
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -316,7 +316,7 @@ class EmbeddingRepository:
                 type_flag = type_mapping.get(card_type.lower())
                 if type_flag:
                     stmt = stmt.where(
-                        CatalogEmbedding.filters[type_flag].as_boolean() == True
+                        CatalogEmbedding.filters[type_flag].as_boolean()
                     )
 
             # CMC filters
@@ -419,7 +419,6 @@ class EmbeddingRepository:
         if not catalog_item_ids:
             return []
 
-        from pgvector.sqlalchemy import Vector
 
         embedding_str = "[" + ",".join(str(x) for x in query_embedding) + "]"
 

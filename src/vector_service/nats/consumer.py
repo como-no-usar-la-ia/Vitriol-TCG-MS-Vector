@@ -3,11 +3,10 @@
 import asyncio
 import json
 import logging
-from datetime import datetime, timezone
 from uuid import UUID
 
 from nats.js import JetStreamContext
-from nats.js.api import ConsumerConfig, AckPolicy, DeliverPolicy
+from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
 
 from vector_service.config import get_settings
 from vector_service.database import get_db_session
@@ -57,6 +56,7 @@ class CatalogResolvedConsumer:
 
         # Cargar registry de juegos una vez al inicio para el dispatch del builder
         from sqlalchemy import select as sa_select
+
         from vector_service.db.models import Game
         async with get_db_session() as session:
             result = await session.execute(sa_select(Game))
@@ -83,7 +83,7 @@ class CatalogResolvedConsumer:
                     await asyncio.sleep(0.1)
                 else:
                     await asyncio.sleep(0.05)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 if not self._running:
                     break
                 await asyncio.sleep(0.1)
@@ -137,8 +137,8 @@ class CatalogResolvedConsumer:
             )
 
             async with get_db_session() as session:
-                from vector_service.services.indexer import VectorIndexer
                 from vector_service.main import get_provider
+                from vector_service.services.indexer import VectorIndexer
 
                 provider = get_provider()
                 settings = get_settings()

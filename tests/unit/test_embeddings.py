@@ -1,7 +1,8 @@
 """Tests for embedding providers."""
 
+from unittest.mock import patch
+
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
 
 from vector_service.embeddings.base import EmbeddingProvider
 from vector_service.embeddings.factory import create_embedding_provider
@@ -20,12 +21,12 @@ class TestFactory:
 
     @patch("vector_service.embeddings.bge_m3.BGEM3Provider")
     def test_create_bge_m3_provider(self, mock_cls):
-        provider = create_embedding_provider(provider_name="bge-m3")
+        create_embedding_provider(provider_name="bge-m3")
         mock_cls.assert_called_once_with(model_name="BAAI/bge-m3", cache_dir=None)
 
     @patch("vector_service.embeddings.glm.GLMProvider")
     def test_create_glm_provider(self, mock_cls):
-        provider = create_embedding_provider(
+        create_embedding_provider(
             provider_name="glm",
             glm_api_key="test-key",
         )
