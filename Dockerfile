@@ -11,28 +11,30 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy shared packages source
-COPY ${PKGS}/mtcg-common/src/mtcg_common /app/mtcg_common/
-COPY ${PKGS}/events/src/mtcg_events /app/mtcg_events/
-COPY ${PKGS}/mtcg-nats-common/src/mtcg_nats_common /app/mtcg_nats_common/
+# Paquetes compartidos: pyproject + README + src para instalarlos con pip.
+# Las dependencias viven en cada pyproject — nada de listas manuales de pip
+# (lección VIT-63: la lista manual divergía y crasheaba en prod con CI verde).
+COPY ${PKGS}/mtcg-common/pyproject.toml ${PKGS}/mtcg-common/README.md /app/vendor/mtcg-common/
+COPY ${PKGS}/mtcg-common/src/ /app/vendor/mtcg-common/src/
+COPY ${PKGS}/events/pyproject.toml ${PKGS}/events/README.md /app/vendor/mtcg-events/
+COPY ${PKGS}/events/src/ /app/vendor/mtcg-events/src/
+COPY ${PKGS}/mtcg-nats-common/pyproject.toml ${PKGS}/mtcg-nats-common/README.md /app/vendor/mtcg-nats-common/
+COPY ${PKGS}/mtcg-nats-common/src/ /app/vendor/mtcg-nats-common/src/
 
-# Copy service source
-COPY ${SVC}/src/vector_service /app/vector_service/
+# Servicio: pyproject.toml como única fuente de dependencias
+COPY ${SVC}/pyproject.toml ${SVC}/README.md /app/svc/
+COPY ${SVC}/src/ /app/svc/src/
 
-# Copy pyproject.toml for reference
-COPY ${SVC}/pyproject.toml /tmp/pyproject.toml
-
-# Install PyTorch CPU-only first (smaller image)
+# torch primero desde el index CPU: la wheel de PyPI arrastra CUDA (multi-GB)
 RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
 
-# Install other dependencies
+# Paquetes locales en un solo comando (mtcg-nats-common depende de mtcg-events)
+# y luego el servicio: pip resuelve todo el grafo desde los pyprojects
 RUN pip install --no-cache-dir \
-    fastapi uvicorn sqlalchemy asyncpg pgvector nats-py httpx \
-    pydantic pydantic-settings python-dotenv click prometheus-client structlog \
-    sentence-transformers
-
-# Set PYTHONPATH
-ENV PYTHONPATH=/app
+    /app/vendor/mtcg-common \
+    /app/vendor/mtcg-events \
+    /app/vendor/mtcg-nats-common \
+    && pip install --no-cache-dir /app/svc
 
 # Create non-root user and cache directory
 RUN useradd -m -u 1000 vector && \
